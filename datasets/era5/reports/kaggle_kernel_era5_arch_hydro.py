@@ -82,13 +82,14 @@ OUT_DIR = next((d for d in ("/kaggle/working", "/content") if os.path.isdir(d)),
 OUT_JSON = os.path.join(OUT_DIR, "era5_arch_hydro_results.json")
 OUT_CSV = os.path.join(OUT_DIR, "era5_arch_hydro_summary.csv")
 
-ROWS = ["greedy", "bon_physics", "trend", "frequency", "spatial"]
+ROWS = ["greedy", "bon_physics", "trend", "frequency", "spatial", "oracle"]
 ROW_LABEL = {
     "greedy": "Greedy (no TTC)",
     "bon_physics": "Best-of-N + physics",
     "trend": "+ trend (multiscale)",
     "frequency": "+ frequency (FreDF)",
     "spatial": "+ spatial (Ours)",
+    "oracle": "Oracle (knows GT, ceiling)",
 }
 
 
@@ -207,7 +208,7 @@ def haversine_matrix(lat, lon):
 
 
 def grid_spectral_clusters(lat_flat, lon_flat, n_clusters, k_neighbors):
-    """Spectral clustering tren do thi kNN Gaussian (great-circle). Tra labels, members."""
+    """Spectral clustering tren do thi kNN Gaussian (great-circle). Tra labels, members, W."""
     from sklearn.cluster import SpectralClustering
     D = haversine_matrix(lat_flat, lon_flat)              # (V, V) km
     V = D.shape[0]
@@ -224,7 +225,21 @@ def grid_spectral_clusters(lat_flat, lon_flat, n_clusters, k_neighbors):
         assign_labels="kmeans", random_state=SEED,
     ).fit_predict(W)
     members = [np.where(labels == c)[0] for c in range(n_clusters)]
-    return labels, members
+    return labels, members, W
+
+
+def moran_i(field, W, S0):
+    """Moran's I cho 1 truong (n_cells,) tren do thi W (n_cells,n_cells). Cao = nhat quan khong gian."""
+    z = field - field.mean()
+    denom = float(np.sum(z * z))
+    if denom < 1e-12:
+        return 0.0
+    return float((len(field) / S0) * (z @ (W @ z)) / denom)
+
+
+def field_moran(field_2d, W, S0):
+    """Moran's I trung binh qua cac buoc thoi gian. field_2d: (n_cells, pred)."""
+    return float(np.mean([moran_i(field_2d[:, t], W, S0) for t in range(field_2d.shape[1])]))
 
 
 # ============================================================
@@ -321,9 +336,14 @@ if __name__ == "__main__":
     n_cells = sel.size
     print(f"ERA5: time={n_time}, cells={n_cells} (grid {lons.size}x{lats.size}), vars={VARS}")
 
-    # ---- Clustering 1 LAN (co dinh qua moi window) ----
+    # ---- Clustering 1 LAN (co dinh qua moi window); W + S0 cho Moran's I ----
     print(f"Spectral clustering: V={n_cells}, C={N_CLUSTERS}, k={K_NEIGHBORS}...")
-    labels, cluster_members = grid_spectral_clusters(lat_sel, lon_sel, N_CLUSTERS, K_NEIGHBORS)
+    labels, cluster_members, W_graph = grid_spectral_clusters(lat_sel, lon_sel, N_CLUSTERS, K_NEIGHBORS)
+    S0_graph = float(W_graph.sum())
+    # metrics phu: moran[seed][arch] (Moran's I TB qua var/window), phys[seed][arch] (|residual| hydrostatic)
+    moran = {sd: {r: [] for r in ROWS} for sd in SEEDS}
+    phys_resid = {sd: {r: [] for r in ROWS} for sd in SEEDS}
+    moran_gt = []   # Moran's I cua ground-truth (tham chieu)
 
     # ---- windows (tat dinh, khong phu thuoc seed) ----
     last_start = n_time - HISTORY_STEPS - PREDICTION_STEPS
@@ -382,7 +402,8 @@ if __name__ == "__main__":
                 for v in VARS:
                     pool[v][i] = pf[v]; coarse[v][i] = pc[v]
 
-            # PASS 2: cham diem + chon / o luoi
+            # PASS 2: cham diem + chon / o luoi. Luu truong da chon de tinh Moran's I + physics.
+            sel_field = {r: {v: np.empty((n_cells, PREDICTION_STEPS), np.float32) for v in VARS} for r in ROWS}
             for i in range(n_cells):
                 c = labels[i]
                 Cz5, Cz1, Ct8 = pool["z500"][i], pool["z1000"][i], pool["t850"][i]   # (N, pred)
@@ -415,20 +436,41 @@ if __name__ == "__main__":
                     "frequency": pick(W_TREND * zt + W_FREQ * zf),          # +trend+freq
                     "spatial":   pick(W_TREND * zt + W_FREQ * zf + W_SPATIAL * zs),  # Ours
                 }
+                # ORACLE: candidate gan gt nhat (joint MSE 3 bien) -> tran ly tuong
+                jmse = np.zeros(N_SAMPLES)
+                for v in VARS:
+                    jmse += np.mean((pool[v][i] - gt[v][i][None]) ** 2, axis=1)
+                sel_idx["oracle"] = int(np.argmin(jmse))
 
                 for v in VARS:
                     g = gt[v][i]
                     results[sd][v]["greedy"].append(float(np.mean((greedy[v][i] - g) ** 2)))
+                    sel_field["greedy"][v][i] = greedy[v][i]
                     for row, j in sel_idx.items():
                         results[sd][v][row].append(float(np.mean((pool[v][i][j] - g) ** 2)))
+                        sel_field[row][v][i] = pool[v][i][j]
+
+            # ---- Moran's I (nhat quan khong gian) + |residual| hydrostatic / kien truc (TB qua var/buoc) ----
+            for r in ROWS:
+                moran[sd][r].append(float(np.mean([field_moran(sel_field[r][v], W_graph, S0_graph) for v in VARS])))
+                rr = sel_field[r]["z500"] - sel_field[r]["z1000"] - R_DRY * sel_field[r]["t850"] * LN2
+                phys_resid[sd][r].append(float(np.mean(np.abs(rr))))
+            if sd == SEEDS[0]:   # Moran's I ground-truth (tat dinh) - 1 lan / window
+                moran_gt.append(float(np.mean([field_moran(gt[v], W_graph, S0_graph) for v in VARS])))
 
             print(f"  w{wi+1}/{len(starts)} seed{sd} scored ({time.time()-t0:.0f}s)")
 
-    # ---- Tong hop qua 3 SEED: MSE moi seed -> mean +- std ----
-    # tbl[sd][v][r] = MSE trung binh toan bo cell/window cua seed do
+    # ---- Tong hop qua SEED: MSE + Moran's I + physics-residual -> mean +- std ----
     tbl = {sd: {v: {r: float(np.mean(results[sd][v][r])) for r in ROWS} for v in VARS} for sd in SEEDS}
     mean_t = {v: {r: float(np.mean([tbl[sd][v][r] for sd in SEEDS])) for r in ROWS} for v in VARS}
     std_t = {v: {r: float(np.std([tbl[sd][v][r] for sd in SEEDS])) for r in ROWS} for v in VARS}
+    # Moran's I + physics-residual: mean qua window roi mean/std qua seed
+    mor_sd = {sd: {r: float(np.mean(moran[sd][r])) for r in ROWS} for sd in SEEDS}
+    mor_mean = {r: float(np.mean([mor_sd[sd][r] for sd in SEEDS])) for r in ROWS}
+    mor_std = {r: float(np.std([mor_sd[sd][r] for sd in SEEDS])) for r in ROWS}
+    phy_sd = {sd: {r: float(np.mean(phys_resid[sd][r])) for r in ROWS} for sd in SEEDS}
+    phy_mean = {r: float(np.mean([phy_sd[sd][r] for sd in SEEDS])) for r in ROWS}
+    moran_gt_val = float(np.mean(moran_gt)) if moran_gt else float("nan")
 
     with open(OUT_JSON, "w") as f:
         json.dump({"config": {"model": MODEL_ID, "history": HISTORY_STEPS, "pred": PREDICTION_STEPS,
@@ -440,14 +482,21 @@ if __name__ == "__main__":
                               "candidate": "Gaussian copula (arXiv:2510.02224)",
                               "selection": "physics pre-filter top-K -> composite energy (trend+freq+spatial), joint-1-index/cell",
                               "spatial": "cluster-anchor per-cell (grid spectral clustering)"},
-                   "mse_mean": mean_t, "mse_std": std_t, "mse_per_seed": tbl}, f, indent=2)
+                   "mse_mean": mean_t, "mse_std": std_t, "mse_per_seed": tbl,
+                   "moran_mean": mor_mean, "moran_std": mor_std, "moran_ground_truth": moran_gt_val,
+                   "phys_residual_mean": phy_mean}, f, indent=2)
 
-    print(f"\n===== ARCH ABLATION (ERA5, TimesFM-3.0, hydrostatic) - MSE mean+-std qua {len(SEEDS)} seed =====")
-    print(f"{'':24s} " + " ".join(f"{v:>22s}" for v in VARS))
+    print(f"\n===== ARCH ABLATION (ERA5, TimesFM-3.0, hydrostatic) - mean+-std qua {len(SEEDS)} seed =====")
+    print(f"{'':26s} " + " ".join(f"{v:>22s}" for v in VARS) + f" {'MoranI':>10s} {'|phys_r|':>12s}")
+    print(f"{'(ground-truth Moran I)':26s} " + " " * (22 * len(VARS) + len(VARS)) + f"{moran_gt_val:10.3f}")
     with open(OUT_CSV, "w") as f:
-        f.write("architecture," + ",".join(f"{v}_mean,{v}_std" for v in VARS) + "\n")
+        f.write("architecture," + ",".join(f"{v}_mean,{v}_std" for v in VARS) + ",moran_mean,moran_std,phys_resid_mean\n")
         for r in ROWS:
-            print(f"{ROW_LABEL[r]:24s} " + " ".join(f"{mean_t[v][r]:12.3f}+-{std_t[v][r]:<8.3f}" for v in VARS))
-            f.write(ROW_LABEL[r] + "," + ",".join(f"{mean_t[v][r]:.5f},{std_t[v][r]:.5f}" for v in VARS) + "\n")
+            print(f"{ROW_LABEL[r]:26s} "
+                  + " ".join(f"{mean_t[v][r]:12.3f}+-{std_t[v][r]:<8.3f}" for v in VARS)
+                  + f" {mor_mean[r]:10.3f} {phy_mean[r]:12.1f}")
+            f.write(ROW_LABEL[r] + "," + ",".join(f"{mean_t[v][r]:.5f},{std_t[v][r]:.5f}" for v in VARS)
+                    + f",{mor_mean[r]:.5f},{mor_std[r]:.5f},{phy_mean[r]:.5f}\n")
     print(f"\nTotal: {time.time()-t0:.0f}s | out: {OUT_JSON}")
-    print("Note: Greedy la point forecast TAT DINH -> std ~ 0 (dung ky vong).")
+    print("Moran's I cao = nhat quan khong gian tot (so voi GT). |phys_r| thap = thoa hydrostatic.")
+    print("Oracle = tran ly tuong (chon candidate gan GT nhat); khoang cach Oracle<->Greedy = headroom verifier.")
