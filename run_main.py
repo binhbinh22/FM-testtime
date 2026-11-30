@@ -299,19 +299,28 @@ def run_one_window(adapter, hist_w, gt_w, coarse_q_by_var, cfg, members, labels,
 
     ablation: "leave_one_out" (mac dinh, cho bang tab:ablation_verifier) hoac
     "cumulative" (cho bang kien truc). Ca hai dung CUNG pool + CUNG pre-filter.
+
+    Tra them `timing` (giay) trong `results["__timing__"]`:
+      - backbone_s: tong thoi gian goi backbone (forward + lay quantile)
+      - verifier_s: thong gian cham diem + chon (search overhead)
+      - total_s
+    Do theo tung cua so, de bang budget bao duoc latency that.
     """
     vars_ = cfg["vars"]
     n_units = hist_w[vars_[0]].shape[0]
     F = cfg["prediction_steps"]
+    t_start = time.time()
 
     # 1. quantile cho tung bien -> pool
     q_pool, q_coarse = {}, {}
+    t_bb = time.time()
     for v in vars_:
         Q, levels = adapter.quantiles([hist_w[v][i] for i in range(n_units)], F)
         q_pool[v] = Q
         qc, _ = adapter.quantiles([hist_w[v][i][::downsample] for i in range(n_units)],
                                   max(1, F // downsample))
         q_coarse[v] = qc
+    backbone_s = time.time() - t_bb
 
     u = tc.copula_u(n_samples - 1, F, rng)
     pool = tc.build_pool_from_quantiles(q_pool, levels, n_samples, rng, u_shared=u)
@@ -345,11 +354,13 @@ def run_one_window(adapter, hist_w, gt_w, coarse_q_by_var, cfg, members, labels,
     for v in vars_:
         greedy[v] = pool[v][:, -1]   # candidate cuoi = median = zero-shot
 
+    verifier_s = 0.0
     for i in range(n_units):
         pu = {v: pool[v][i] for v in vars_}
         cu = {v: coarse[v][i] for v in vars_}
         bgf = {v: bg_fore[v][labels[i]] for v in vars_}
         rdf = {v: ref_dev[v][i] for v in vars_}
+        t_ver = time.time()
 
         if cfg["physics"] == "hydrostatic":
             e_phys = np.array([tc.hydrostatic_score(pu["z500"][j], pu["z1000"][j],
@@ -375,8 +386,18 @@ def run_one_window(adapter, hist_w, gt_w, coarse_q_by_var, cfg, members, labels,
                 continue
             for v in vars_:
                 results[m][v][i] = pu[v][j]
+        verifier_s += time.time() - t_ver
 
     # 4. metric: MSE per bien (don vi goc), Moran's I, |residual| physics
+    results["__timing__"] = {
+        "backbone_s": float(backbone_s),
+        "verifier_s": float(verifier_s),
+        "total_s": float(time.time() - t_start),
+        "n_units": int(n_units),
+        # latency bao theo "s/sample" nhu ban thao yeu cau (tab:ablation_compute)
+        "verifier_s_per_sample": float(verifier_s / max(1, n_units)),
+        "backbone_s_per_sample": float(backbone_s / max(1, n_units)),
+    }
     return results, greedy, pool
 
 
@@ -467,10 +488,18 @@ def main(argv=None):
     print("loaded:", adapter.meta())
 
     per_seed = {}
+    timing_per_seed = {}
+    # Cac hang = 5 hang bang main + cac hang ablation cua kieu dang chon.
+    variants = (tc.CUMULATIVE_VARIANTS if args.ablation == "cumulative"
+                else tc.LEAVE_ONE_OUT_VARIANTS)
+    vnames = [n for n, _w, _f in variants]
+    rows = [m for m in tc.SELECTION_METHODS if m != "greedy"]
+    rows += [n for n in vnames if n not in rows] + ["random_selection"]
+
     for seed in args.seeds:
         rng = np.random.default_rng(seed)
-        acc = {m: {v: [] for v in cfg["vars"]}
-               for m in tc.SELECTION_METHODS}
+        acc = {m: {v: [] for v in cfg["vars"]} for m in rows}
+        tacc = []
         for wi, s in enumerate(starts):
             hist_w = {v: hist[v][wi] for v in cfg["vars"]}
             gt_w = {v: gt[v][wi] for v in cfg["vars"]}
@@ -482,22 +511,27 @@ def main(argv=None):
                 alpha_by_unit, bg_hist, args.n_samples, args.n_coarse,
                 args.k_physics, args.kernel_fine, args.downsample, weights,
                 rng, seed, lat, lon, do_oracle=True, ablation=args.ablation)
+            tacc.append(res.pop("__timing__", {}))
             for v in cfg["vars"]:
                 g = gt_w[v]
                 acc["greedy"][v].append(float(np.mean((greedy[v] - g) ** 2)))
-                for m in tc.SELECTION_METHODS:
+                for m in rows:
                     if m in res:
                         acc[m][v].append(float(np.mean((res[m][v] - g) ** 2)))
             print(f"  seed{seed} window {wi + 1}/{len(starts)} "
                   f"({time.time() - t0:.0f}s)")
         per_seed[seed] = {m: {v: float(np.mean(acc[m][v])) if acc[m][v] else None
                               for v in cfg["vars"]}
-                          for m in tc.SELECTION_METHODS}
-
-
+                          for m in ["greedy"] + rows}
+        # latency: trung binh qua cac cua so (moi cua so do 1 lan)
+        timing_per_seed[seed] = {
+            k: (float(np.mean([t[k] for t in tacc if k in t])) if tacc else None)
+            for k in ("backbone_s", "verifier_s", "total_s",
+                      "verifier_s_per_sample", "backbone_s_per_sample")
+        }
 
     # ---- tong hop mean/std qua seed ----
-    methods = tc.SELECTION_METHODS
+    methods = ["greedy"] + rows
     summary = {}
     for m in methods:
         summary[m] = {}
@@ -534,6 +568,19 @@ def main(argv=None):
                         for m in methods},
         "mse_std_per_var": {m: {v: summary[m][v][1] for v in cfg["vars"]}
                             for m in methods},
+        "latency": {
+            "per_seed": timing_per_seed,
+            "verifier_s_per_sample_mean": float(np.mean(
+                [timing_per_seed[s]["verifier_s_per_sample"] for s in args.seeds
+                 if timing_per_seed[s]["verifier_s_per_sample"] is not None] or [float("nan")])),
+            "backbone_s_per_sample_mean": float(np.mean(
+                [timing_per_seed[s]["backbone_s_per_sample"] for s in args.seeds
+                 if timing_per_seed[s]["backbone_s_per_sample"] is not None] or [float("nan")])),
+            "note": "verifier_s = search overhead (tuyen tinh theo N); "
+                    "backbone_s = forward (hang so theo N voi quantile head)",
+        },
+        "ablation_mode": args.ablation,
+        "cluster_method": args.cluster_method,
         "runtime_s": time.time() - t0,
     }
     tag = args.tag or f"{args.dataset}_{args.backbone}"

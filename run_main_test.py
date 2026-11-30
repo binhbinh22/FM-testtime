@@ -77,6 +77,7 @@ def test_leave_one_out_du_6_hang_theo_ban_thao():
     """Ban thao hua leave-one-out voi 5 hang + random control (muc 3.7)."""
     res, _greedy, _pool = _run("leave_one_out")
     assert "full" in res, sorted(res)
+    assert "__timing__" in res, sorted(res)
     assert "wo_trend" in res and "wo_freq" in res and "wo_spatial" in res, sorted(res)
     assert "wo_physics_filter" in res, sorted(res)
     # Hang random-selection la hang chong phan bien "chi can sample nhieu" -> BAT BUOC.
@@ -108,8 +109,14 @@ def test_moi_hang_dung_shape():
     cfg = rm.DATASET_CFG["era5"]
     n_units, F = greedy[cfg["vars"][0]].shape
     for m, per_var in res.items():
+        if m == "__timing__":
+            continue
         for v in cfg["vars"]:
             assert per_var[v].shape == (n_units, F), (m, v, per_var[v].shape)
+    # __timing__ phai co mat va co du truong latency
+    assert "__timing__" in res, "thieu __timing__"
+    for k in ("backbone_s", "verifier_s", "verifier_s_per_sample"):
+        assert k in res["__timing__"], k
 
 
 @test
