@@ -372,3 +372,73 @@ Tên file, tên hàm, cách chia batch, kích thước pool mặc định, cách
 - **Q3. `sigma_metric` cho từng dataset lấy từ đâu?** SPEC metric normalization đã treo câu này
   (`docs/ABLATION_REPORT_v2.md` mục 7). Không có nó thì **số gộp** không điền được vào bảng; số
   per-variable thì vẫn điền được. Vì vậy câu này chặn Pha 5, không chặn Pha 1-4.
+- **Q4. Physics pre-filter đang LÀM HẠI kết quả (phát hiện 2026-11-30).** Xem mục 12. Cần chốt:
+  giữ pre-filter như bản thảo đã hứa, hay đổi sang phương án khác và sửa bản thảo cho khớp.
+
+---
+
+## 12. Phát hiện khi chạy thật (2026-11-30) — physics pre-filter làm hại
+
+**(C) Đây là số TÔI đo, không phải số của paper.** Chạy `run_main.py --backbone chronos2
+--dataset era5 --max-units 64 --n-windows 1 --n-clusters 8`, 66 ô lưới, 1 cửa sổ, 20 candidate,
+`K_PHYSICS = 10`. Đây là **chạy thử nhỏ**, không phải kết quả cuối, nhưng tín hiệu đủ rõ để báo.
+
+### 12.1 Verifier gần như không tương quan với độ chính xác thật
+
+| Đo | Giá trị |
+|---|---|
+| Spearman(composite energy, MSE thật), trung bình qua 66 ô | **+0.247** |
+| Spearman(composite energy, MSE thật), trung vị | +0.287 |
+| Spearman(`e_phys`, MSE thật), trung bình | **−0.097** |
+| Spearman(`e_phys`, MSE thật), trung vị | **−0.414** |
+| Verifier chọn đúng candidate tốt nhất thật | 31.8% |
+| Pre-filter giữ được candidate tốt nhất thật trong top-K | 30.3% |
+
+Composite energy tương quan **dương nhưng yếu** với MSE thật (+0.25) — nghĩa là nó có mang chút
+thông tin, nhưng yếu. Riêng `e_phys` tương quan **âm**: candidate càng "thỏa vật lý" thì MSE thật
+càng **tệ**.
+
+### 12.2 Cơ chế: pre-filter chọn candidate phẳng
+
+| Đo trên `t850` | Giá trị |
+|---|---|
+| Độ phẳng (`std candidate / std lịch sử`) của candidate được physics chọn | **0.594** |
+| Độ phẳng của median (zero-shot) | 0.211 |
+| Vị trí trung bình của median trong bảng xếp hạng `e_phys` | 8.5 / 20 |
+| Median nằm trong top-10 vật lý | 57.6% |
+
+Candidate "thỏa vật lý" nhất có biên độ **gần gấp 3 lần** median. Với bài toán dự báo, candidate
+phẳng có MSE lớn vì nó không bám theo dao động thật. Đây đúng cái bẫy mà ghi chú của chính dự án
+đã cảnh báo: *"candidate phẳng được điểm tốt giả tạo"* (`docs/ANALYSIS_PLAN.md`, mục physics mới).
+
+### 12.3 Hệ quả lên bảng main (chạy thử, chưa phải kết quả cuối)
+
+| Phương pháp | z500 | z1000 | t850 |
+|---|---|---|---|
+| greedy (zero-shot) | **1 230 515** | **468 674** | 22.44 |
+| bon_physics | 3 244 378 | 1 032 765 | 51.18 |
+| trend | 2 028 876 | 702 177 | 30.63 |
+| frequency | 2 057 852 | 720 588 | 29.98 |
+| spatial (Ours) | 1 753 834 | 661 054 | **27.94** |
+| oracle (trần) | 796 704 | 362 894 | 23.81 |
+
+Đọc bảng: **zero-shot thắng mọi phương pháp ở z500 và z1000**. Phương pháp của ta chỉ thắng ở t850.
+Oracle tốt hơn zero-shot ở cả ba biến, nên **pool CÓ chứa candidate tốt hơn zero-shot** — vấn đề
+nằm ở khâu chọn, không phải ở pool.
+
+**(C) Đây là kết quả thất bại, và phải báo cáo là thất bại**, không được chỉnh cho đẹp. Nhưng đây
+mới là 1 cửa sổ / 66 ô / 1 seed, chưa đủ để kết luận cho paper.
+
+### 12.4 Ba hướng xử lý (chờ chủ dự án chốt)
+
+1. **Bỏ pre-filter, để verifier chấm toàn bộ pool.** Rủi ro thấp, và có bằng chứng ủng hộ: `e_phys`
+   tương quan âm với MSE thật. Nhưng làm bản thảo sai ở `elsarticle-template-num.tex:365` (đang
+   hứa với người đọc là có pre-filter), nên phải sửa cả bản thảo.
+2. **Giữ pre-filter nhưng thêm số hạng chống-phẳng** (ví dụ phạt `std` thấp, như
+   `activity_penalty` mà `physics_verifier.py:90` đã có sẵn). Trung thành với thiết kế paper hơn,
+   nhưng thêm một siêu tham số nữa phải tune.
+3. **Chạy đủ lớn trước khi kết luận** (nhiều cửa sổ, nhiều seed, toàn bộ ô lưới). Có thể hiệu ứng
+   này biến mất ở mẫu lớn. Đây là hướng đúng về phương pháp luận, nhưng tốn compute.
+
+**Đề xuất của người soạn:** làm hướng 3 trước (vì 66 ô/1 cửa sổ chưa đủ kết luận), đồng thời chuẩn
+bị sẵn code cho hướng 1 và 2 để chạy so sánh. Cần chủ dự án chốt.
