@@ -20,7 +20,7 @@ Bốn model (checkpoint do chủ dự án chỉ định, đã verify tồn tại
 
 | Nhãn trong bảng | Checkpoint | Tham số | License |
 |---|---|---|---|
-| TimesFM-2.0 | `google/timesfm-2.0-500m-pytorch` | 498.828.960 | apache-2.0 |
+| TimesFM-2.5 | `google/timesfm-2.5-200m-pytorch` | 200.000.000 | apache-2.0 |
 | Moirai-2.0 (R, small) | `Salesforce/moirai-2.0-R-small` | 11.387.208 | cc-by-nc-4.0 |
 | TimesFM-3.0 | `google/timesfm-3.0-pytorch` | (không đọc từ API) | timesfm-non-commercial-license-v1.0 |
 | Chronos-2 | `amazon/chronos-2` | 119.477.664 | apache-2.0 |
@@ -53,7 +53,8 @@ mỗi thí nghiệm là một file tự chứa (v13, v14, v15, era5_main, era5_a
   vẫn ghi nhãn như đã bật → sai lệch công bố.
 - Số của model này lọt vào hàng của model khác (mislabel). Kernel `viz_fmts_algo3.py:20-21` đã tự
   cảnh báo đúng lỗi này.
-- Chạy TimesFM-2.0 bằng một API khác hẳn 3 model còn lại mà không ghi rõ trong báo cáo.
+- Chạy một backbone bằng API khác hẳn 3 model còn lại mà không ghi rõ trong báo cáo. (Rủi ro này
+  đã được loại bỏ ở quyết định 5: cả 4 model nay dùng chung quantile head.)
 
 ---
 
@@ -62,7 +63,7 @@ mỗi thí nghiệm là một file tự chứa (v13, v14, v15, era5_main, era5_a
 ### 3.1 Checkpoint tồn tại (verify 2026-11-30, HuggingFace API)
 
 `https://huggingface.co/api/models/<id>` trả 200 cho cả 4: `amazon/chronos-2`,
-`Salesforce/moirai-2.0-R-small`, `google/timesfm-2.0-500m-pytorch`, và `google/timesfm-3.0-pytorch`
+`Salesforce/moirai-2.0-R-small`, `google/timesfm-2.5-200m-pytorch`, và `google/timesfm-3.0-pytorch`
 (3.0 không đọc lại API trong phiên này, nhưng xuất hiện trong tài liệu PyPI `timesfm` — xem 3.3).
 
 License đáng lưu ý **(A)**: Moirai-2.0-R-small là **cc-by-nc-4.0** (phi thương mại) và TimesFM-3.0
@@ -147,6 +148,9 @@ từng chạy**.
 
 ### 3.6 TimesFM-2.0 cần API legacy, và API đó KHÔNG cài được trên Python 3.13 (verify 2026-11-30)
 
+> **Lịch sử — đã được thay bởi quyết định 5.** Mục này giữ lại vì nó là bằng chứng cho quyết định
+> đổi sang TimesFM-2.5, không còn mô tả trạng thái hiện tại. Code hiện dùng `TimesFM25Adapter`.
+
 - Model card `google/timesfm-2.0-500m-pytorch` chỉ API legacy: `timesfm.TimesFm(hparams=timesfm.TimesFmHparams(...), checkpoint=timesfm.TimesFmCheckpoint(huggingface_repo_id="google/timesfm-2.0-500m-pytorch"))`, rồi `point, quantile = tfm.forecast(forecast_input, freq=[...])`. Card ghi rõ 2.0 *"focuses on point forecasts. We experimentally offer 10 quantile heads but they have not been calibrated after pretraining."*
 - `timesfm` 3.0.2 và 2.0.2 **chỉ** export `TimesFM_2p5_200M_torch`, `TimesFM_2p5_200M_flax`, `TimesFM3Forecaster`, `TimesFM3Torch`. **Không có** class loader cho 2.0.
 - README PyPI ghi 1.0/2.0 *"archived in the subdirectory `v1`"* và *"`pip install timesfm==1.3.0`"*. Nhưng `pip index versions timesfm` trong `.venv` (Python 3.13.12) chỉ thấy `3.0.2, 3.0.1, 3.0.0, 2.0.2, 2.0.1, 2.0.0, 1.0.0`; `pip install timesfm==1.3.0` → **No matching distribution found**. Wheel 1.3.0 khai `requires_python <3.12`.
@@ -172,7 +176,24 @@ từng chạy**.
 
 **Kết luận (A):** TimesFM-2.0 là model **đắt nhất** trong 4 model, vì phải chạy bằng một API khác hẳn
 (`TimesFm` legacy, không phải `predict_batch` quantile-head) **và** cần interpreter Python ≤3.11.
-Ba model còn lại dùng chung được một interface quantile.
+Ba model còn lại dùng chung được một interface quantile. **Đây chính là lý do dẫn tới quyết định 5**
+(đổi sang TimesFM-2.5, xem mục 3.12).
+
+### 3.12 API TimesFM-2.5 (verify 2026-11-30, source trong wheel `timesfm==3.0.2`)
+
+Thay cho TimesFM-2.0 theo quyết định 5. File `timesfm/timesfm_2p5/`:
+
+- Checkpoint `google/timesfm-2.5-200m-pytorch` (verify 2026-11-30, Apache-2.0, 200M tham số).
+- `TimesFM_2p5_200M_torch.from_pretrained(model_id)` (kế thừa `PyTorchModelHubMixin`).
+- `.compile(ForecastConfig(max_context, max_horizon, normalize_inputs, use_continuous_quantile_head, force_flip_invariance, infer_is_positive, fix_quantile_crossing, per_core_batch_size))` — **phải gọi `compile()` trước**, nếu không `forecast()` raise `RuntimeError("Model is not compiled")`.
+- `.forecast(horizon: int, inputs: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]`; trả `(point, quantile)` với quantile shape `(B, H, 1 + q)`.
+- `TimesFM_2p5_200M_Definition` (`timesfm_2p5_base.py:85`) có `quantiles = [0.1, ..., 0.9]` (q=9), `context_limit = 16384`, `input_patch_len = 32`.
+- **Cột quantile (A):** `full_forecast` gồm `1 + q` cột; `_compiled_decode` ghép `pf_outputs` (point) trước rồi mới tới quantile, nên **cột 0 = point, cột 1..9 = quantile 0.1..0.9**.
+- Hai cái bẫy đã gặp thật khi code adapter:
+  1. `TimesFM_2p5_200M_Definition` **không** được re-export ở `timesfm` top level (chỉ có `TimesFM_2p5_200M_torch`), phải import từ `timesfm.timesfm_2p5.timesfm_2p5_base`.
+  2. `quantiles` là dataclass field dùng `default_factory`, nên phải lấy từ **instance** `TimesFM_2p5_200M_Definition().quantiles`, không phải từ class.
+
+**Đã chạy thật (C, 2026-12-01):** `TimesFM25Adapter` trên checkpoint thật trả `Q` shape `(3, 24, 9)`, levels `[0.1..0.9]`, quantile đơn điệu tăng (min diff 0.233).
 
 ### 3.7 Bản thảo đang lệch code
 
@@ -222,10 +243,12 @@ thì không**. Hai kernel hiện không so sánh trực tiếp được.
 | `timesfm==3.0.2` wheel | Code | `TimesFM3Forecaster.predict_batch(contexts, horizon, return_quantiles=True)` → `ForecastOutput(forecast, quantiles (H,9))` | Adapter quantile cho TimesFM-3.0 |
 | `chronos-forecasting==2.3.2` | Code cài sẵn | `BaseChronosPipeline.predict_quantiles(list_1d) -> (list[Tensor], list[Tensor])` | Adapter quantile cho Chronos-2 |
 | `uni2ts` GitHub | Code | `Moirai2Forecast(..., module=Moirai2Module.from_pretrained(id)).create_predictor(...)` → `QuantileForecast` | Adapter quantile cho Moirai-2.0 |
-| Model card `timesfm-2.0-500m-pytorch` | Tài liệu | `timesfm.TimesFm(hparams, checkpoint).forecast(inputs, freq)` → `(point, quantile)` | Adapter legacy cho TimesFM-2.0 |
+| Model card `timesfm-2.0-500m-pytorch` | Tài liệu | `timesfm.TimesFm(hparams, checkpoint).forecast(inputs, freq)` → `(point, quantile)` | (đã bỏ) adapter legacy cho TimesFM-2.0 |
+| `timesfm==3.0.2`, `timesfm/timesfm_2p5/` | Code | `TimesFM_2p5_200M_torch.from_pretrained(id).compile(ForecastConfig).forecast(horizon, inputs)` → `(point, quantile (B,H,10))` | Adapter quantile cho TimesFM-2.5 |
 
 **Ta mượn:** interface quantile có sẵn của từng model. **Ta phải tự làm:** lớp adapter chuẩn hoá 4 API
-khác nhau về **một** chữ ký duy nhất, và tự lo phần cài đặt môi trường cho TimesFM-2.0.
+khác nhau về **một** chữ ký duy nhất. Sau quyết định 5, cả 4 model dùng chung một môi trường nên
+không còn phần cài đặt riêng cho TimesFM-2.0.
 
 ---
 
@@ -287,7 +310,8 @@ thay vì tự `linspace` như `proposers_quantile.py:124-125` đang làm (đoán
 ### 6.4 Chống mislabel
 
 `config` ghi cả `backbone` **và** `checkpoint` **và** `adapter_class`. Nếu một model phải dùng API
-legacy (TimesFM-2.0), ghi thêm `api: legacy_v1` để báo cáo nêu được.
+nào dùng API khác (như TimesFM-2.0 legacy trước đây), ghi thêm `api: legacy_v1` để báo cáo nêu được.
+Hiện cả 4 model đều là `api: quantile_head` nên không cần nhánh này.
 
 ### 6.5 Môi trường
 
@@ -296,7 +320,7 @@ legacy (TimesFM-2.0), ghi thêm `api: legacy_v1` để báo cáo nêu được.
 | TimesFM-3.0 | ≥3.10 | `pip install "timesfm[torch]"` (KHÔNG `pip install timesfm3`) |
 | Chronos-2 | ≥3.10 | `pip install chronos-forecasting` |
 | Moirai-2.0 | ≥3.10 | `pip install uni2ts` (hoặc git), kèm `gluonts`, `lightning` |
-| TimesFM-2.0 | **≤3.11** | cần `timesfm` bản v1 (`TimesFm`); xem quyết định 3 |
+| TimesFM-2.5 | ≥3.10 | `pip install "timesfm[torch]"`, **cùng package với TimesFM-3.0** |
 
 ---
 
@@ -309,7 +333,7 @@ legacy (TimesFM-2.0), ghi thêm `api: legacy_v1` để báo cáo nêu được.
 | Ablation kiến trúc (cumulative) | ✅ | |
 | Ablation budget + latency | ✅ | |
 | Ablation clustering + Moran's I | ✅ | |
-| TimesFM-2.0 | ✅ (nếu chốt được môi trường) | |
+| TimesFM-2.5 (thay 2.0) | ✅ | |
 | Bảng per-variable ở phụ lục | | ✅ |
 
 **Pha 1 — adapter + test CPU.** Viết `fm_backbones.py`; test bằng dữ liệu giả trên CPU cho phần
@@ -327,7 +351,8 @@ bảng trong `elsarticle-template-num.tex:399-614`.
 **Pha 5 — đối chiếu và điền bảng.** *Xong khi:* mọi số trong `.tex` truy được về một file output
 trong repo (khắc phục 3.10).
 
-**Phụ thuộc:** quyết định 2 (TimesFM-2.0) và 3 (physics main hay pre-filter) phải chốt trước Pha 2.
+**Phụ thuộc:** quyết định 3 (physics pre-filter hay không) vẫn treo ở dạng Q4, nhưng **không chặn**
+Pha 1-4 vì code đã có `--k-physics` chạy được cả hai mức. Quyết định 5 đã đóng phần TimesFM-2.0.
 
 ---
 
@@ -335,7 +360,7 @@ trong repo (khắc phục 3.10).
 
 | Rủi ro | Giảm thiểu |
 |---|---|
-| TimesFM-2.0 không cài được trên Kaggle (Python 3.12+) | Chốt quyết định 2; nếu bắt buộc, chạy riêng trên image Python 3.10 hoặc dùng `transformers` `TimesFmModelForPrediction` và **ghi rõ API khác** |
+| ~~TimesFM-2.0 không cài được trên Kaggle~~ | **Đã hết** nhờ quyết định 5 (dùng TimesFM-2.5, cùng package `timesfm` với 3.0) |
 | 4 model có interface khác nhau → số không so sánh được | Adapter chuẩn hoá + test shape; ghi `n_levels` và `api` vào output |
 | Chronos-2/Moirai-2.0 quantile chỉ 9 mức → pool nghèo hơn Chronos-1 sampler thật | Ghi rõ trong báo cáo; đây đúng là câu hỏi reviewer đã nêu (`docs/paper_peer_review/meta-review.md:123`) |
 | Verifier lệch giữa main và ablation (3.8) | Quyết định 3: dùng **một** định nghĩa cho cả hai |
@@ -365,15 +390,18 @@ Tên file, tên hàm, cách chia batch, kích thước pool mặc định, cách
 1. **(2026-11-30) Tham số hoá một kernel thành `--backbone`.** Chủ dự án chọn, nguyên văn: *"Tham số hoá 1 kernel thành --backbone"*.
 2. **(2026-11-30) Bảng main = 4 model × 2 dataset, không có backbone "mặc định".** Chủ dự án chọn, nguyên văn: *"Bảng main = 4 model × 2 dataset, không có 'mặc định'"*. Việc này thay thế cách trình bày "Chronos-2 là mặc định" ở `elsarticle-template-num.tex:279` và `:374-388`.
 3. **(2026-11-30) Physics ở bảng main dùng pre-filter top-K, giống ablation.** Chủ dự án chọn, nguyên văn: *"Pre-filter cho cả hai"*. Việc này **thay thế** hành vi số hạng cộng mềm ở `era5_main_hydro:458`, và làm main khớp với caption `elsarticle-template-num.tex:365`. Từ nay chỉ có **một** định nghĩa physics cho cả main và ablation.
-4. **(2026-11-30) TimesFM-2.0 chạy trên Kaggle image Python 3.10 với `timesfm` bản v1 (API legacy).** Chủ dự án chọn, nguyên văn: *"Kaggle Python 3.10 + timesfm v1 legacy"*. Hệ quả: TimesFM-2.0 **không** dùng chung môi trường với 3 model còn lại; kernel phải ghi `api: legacy_v1` vào output.
+4. **(2026-11-30) TimesFM-2.0 chạy trên Kaggle image Python 3.10 với `timesfm` bản v1 (API legacy).** Chủ dự án chọn, nguyên văn: *"Kaggle Python 3.10 + timesfm v1 legacy"*. Hệ quả: TimesFM-2.0 **không** dùng chung môi trường với 3 model còn lại; kernel phải ghi `api: legacy_v1` vào output. **Được thay bởi quyết định 5.**
+5. **(2026-12-01) Thay TimesFM-2.0 bằng TimesFM-2.5.** Chủ dự án chọn, nguyên văn: *"Đổi sang TimesFM-2.5 cho gọn"*. Lý do kỹ thuật: 2.0 chỉ có API legacy và cần Python ≤3.11, nên không chạy chung môi trường được với 3 model kia; 2.5 nằm trong cùng package `timesfm` như 3.0. Checkpoint: `google/timesfm-2.5-200m-pytorch` (verify tồn tại 2026-11-30, Apache-2.0, 200M tham số). Việc này **thay thế** quyết định 4 và đóng Q2. Hệ quả: **cả 4 backbone chạy trong MỘT môi trường**, không cần image Kaggle riêng.
 
 **Câu hỏi mở (cần chốt trước Pha 5)**
 
 - **Q3. `sigma_metric` cho từng dataset lấy từ đâu?** SPEC metric normalization đã treo câu này
   (`docs/ABLATION_REPORT_v2.md` mục 7). Không có nó thì **số gộp** không điền được vào bảng; số
   per-variable thì vẫn điền được. Vì vậy câu này chặn Pha 5, không chặn Pha 1-4.
-- **Q4. Physics pre-filter đang LÀM HẠI kết quả (phát hiện 2026-11-30).** Xem mục 12. Cần chốt:
-  giữ pre-filter như bản thảo đã hứa, hay đổi sang phương án khác và sửa bản thảo cho khớp.
+- **Q4. Physics pre-filter đang LÀM HẠI kết quả (phát hiện 2026-11-30).** Xem mục 12. Chủ dự án chốt
+  2026-12-01: *"Khoan, cứ hoàn thiện code trước"* — tức **hoãn quyết định**, ưu tiên xong code. Code
+  đã có sẵn `--k-physics` để chạy cả hai mức (K=10 có lọc, K=N không lọc) khi cần so.
+- **Q2. ĐÃ ĐÓNG** bằng quyết định 5 (TimesFM-2.5 thay TimesFM-2.0).
 
 ---
 
