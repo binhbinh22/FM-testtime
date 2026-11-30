@@ -1,0 +1,491 @@
+"""Runner tham so hoa: `--backbone` x `--dataset` cho bang main + ablation.
+
+THAY THE 5 kernel chep tay (era5_main_hydro, era5_arch_hydro, v13, v14, v15).
+Mot entry point duy nhat, chon backbone va dataset bang tham so:
+
+    # ERA5, mac dinh TimesFM-3.0
+    python run_main.py --backbone timesfm3 --dataset era5 --out-dir out/
+
+    # WEATHER-5K, Moirai-2.0
+    python run_main.py --backbone moirai2 --dataset weather5k --out-dir out/
+
+    # Quet ca 4 backbone (chay rieng tung lan vi TimesFM-2.0 can python<=3.11)
+    for b in timesfm3 chronos2 moirai2; do
+      python run_main.py --backbone $b --dataset era5 --out-dir out/ ; done
+
+Tren Kaggle: them `--data-root /kaggle/input/...`. Tren may co file san: de trong.
+
+Phan KHONG phu thuoc model nam trong ttc_core.py; phan boc model nam trong
+fm_backbones.py. File nay chi con: doc du lieu, clustering, va vong lap.
+
+Quyet dinh da chot (docs/DESIGN_backbone_parameterized_kernel.md):
+  - Q1: physics la PRE-FILTER top-K cho CA main va ablation (quyet dinh 3).
+  - Q2: TimesFM-2.0 chay python<=3.11 voi timesfm v1 (quyet dinh 4).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import ttc_core as tc  # noqa: E402
+from fm_backbones import BACKBONE_REGISTRY, DEFAULT_LEVELS, get_adapter  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Cau hinh theo dataset
+# ---------------------------------------------------------------------------
+
+DATASET_CFG = {
+    "era5": {
+        "vars": ["z500", "z1000", "t850"],
+        "physics": "hydrostatic",
+        "history_steps": 512,
+        "prediction_steps": 64,
+        "n_clusters": 32,
+        "k_neighbors": 8,
+        "n_windows": 3,
+        "freq": 0,
+    },
+    "weather5k": {
+        "vars": ["TMP", "WND_RATE", "SLP"],
+        "physics": "pw",
+        "history_steps": 48,
+        "prediction_steps": 24,
+        "n_clusters": 64,
+        "k_neighbors": 12,
+        "n_windows": 6,
+        "freq": 0,
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Clustering
+# ---------------------------------------------------------------------------
+
+def _haversine_matrix(lat, lon):
+    EARTH_R = 6371.0088
+    lat_r, lon_r = np.radians(lat), np.radians(lon)
+    dlat = lat_r[:, None] - lat_r[None, :]
+    dlon = lon_r[:, None] - lon_r[None, :]
+    a = (np.sin(dlat / 2) ** 2
+         + np.cos(lat_r[:, None]) * np.cos(lat_r[None, :]) * np.sin(dlon / 2) ** 2)
+    return EARTH_R * 2 * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+
+
+def grid_spectral_clusters(lat_flat, lon_flat, n_clusters, k_neighbors, seed=0):
+    """Spectral clustering tren do thi kNN Gaussian (great-circle).
+
+    Chep nguyen tu era5_arch_hydro:210-228 de giu dung ket qua cu.
+    """
+    from sklearn.cluster import SpectralClustering
+
+    D = _haversine_matrix(lat_flat, lon_flat)
+    V = D.shape[0]
+    knn = np.sort(D, axis=1)[:, 1:k_neighbors + 1]
+    sigma = float(np.median(knn)) + 1e-9
+    Wfull = np.exp(-D ** 2 / (2 * sigma ** 2))
+    idx = np.argsort(D, axis=1)[:, 1:k_neighbors + 1]
+    mask = np.zeros_like(Wfull)
+    mask[np.repeat(np.arange(V), k_neighbors), idx.reshape(-1)] = 1.0
+    mask = np.maximum(mask, mask.T)
+    W = Wfull * mask
+    labels = SpectralClustering(
+        n_clusters=n_clusters, affinity="precomputed",
+        assign_labels="kmeans", random_state=seed,
+    ).fit_predict(W)
+    members = [np.where(labels == c)[0] for c in range(n_clusters)]
+    return labels, members, W
+
+
+def station_clusters(lat, lon, n_clusters, k_neighbors, seed=0):
+    """Clustering tram: uy quyen cho module canonical da test local.
+
+    `spectral_cluster_stations` tra ve (labels, S, W_gaussian) - phai unpack,
+    khong duoc dung ca tuple lam labels (loi 0-d array).
+    """
+    from datasets.weather5k.station_clustering import spectral_cluster_stations
+
+    labels, _S, W = spectral_cluster_stations(lat, lon, n_clusters,
+                                              k_neighbors=k_neighbors, seed=seed)
+    labels = np.asarray(labels).reshape(-1)
+    members = [np.where(labels == c)[0] for c in range(n_clusters)]
+    return labels, members, W
+
+
+# ---------------------------------------------------------------------------
+# Nap du lieu
+# ---------------------------------------------------------------------------
+
+def _find(root, name):
+    """Tim file theo ten trong vai duong dan thuong gap."""
+    cands = [
+        os.path.join(root, name),
+        os.path.join(root, "processed", name),
+        os.path.join(root, "datasets", "weather5k", "processed", name),
+        name,
+    ]
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    raise FileNotFoundError(f"khong thay {name} (da thu: {cands})")
+
+
+def _even_indices(n, target):
+    """Chon `target` chi so rai deu tren [0, n). target<=0 hoac >=n -> lay het."""
+    if target is None or target <= 0 or target >= n:
+        return np.arange(n)
+    return np.unique(np.linspace(0, n - 1, int(target)).round().astype(int))
+
+
+def load_era5(root, cfg, max_units=None):
+    """Tra ve (hist_by_var, gt_by_var, lat, lon, starts).
+
+    hist[v] shape (n_windows, n_units, history_steps), gt[v] (n_windows, n_units, pred).
+    `max_units` gioi han so o luoi lay mau (rai deu theo ca lat lan lon), dung de
+    chay thu nhanh. Mac dinh None = dung toan bo luoi 32x64.
+    """
+    import xarray as xr
+
+    path = _find(root, "era5_test_2017_2018_hydro.nc")
+    ds = xr.open_dataset(path)
+    lat = ds["latitude"].values
+    lon = ds["longitude"].values
+    H, F = cfg["history_steps"], cfg["prediction_steps"]
+    # QUAN TRONG: trong file .nc nay, mang cua bien co thu tu (time, lon, lat) -
+    # do duoc la z500 shape (2920, 64, 32) trong khi lat=32, lon=64. Phai
+    # transpose tuong minh ve (time, lat, lon), neu khong moi thu dung sau
+    # (haversine, Moran's I, thu tu flatten) se lech truc.
+    data = {v: ds[v].transpose("time", "latitude", "longitude").values
+            for v in cfg["vars"]}                   # (time, lat, lon)
+    T = data[cfg["vars"][0]].shape[0]
+    starts = [int(s) for s in np.linspace(0, T - H - F - 1, cfg["n_windows"])]
+
+    # Chon o luoi TRUOC, roi moi duoi ve (V, T). Lam nguoc se cat nham truc thoi gian.
+    n_lat_full, n_lon_full = len(lat), len(lon)
+    if max_units and max_units < n_lat_full * n_lon_full:
+        # rai deu tren luoi 2D: chon theo ti le ca hai truc
+        ratio = (max_units / (n_lat_full * n_lon_full)) ** 0.5
+        n_lat = max(1, int(round(n_lat_full * ratio)))
+        n_lon = max(1, int(round(n_lon_full * ratio)))
+        lat_i = _even_indices(n_lat_full, n_lat)
+        lon_i = _even_indices(n_lon_full, n_lon)
+    else:
+        lat_i = np.arange(n_lat_full)
+        lon_i = np.arange(n_lon_full)
+    n_lat, n_lon = len(lat_i), len(lon_i)
+
+    hist, gt = {}, {}
+    for v in cfg["vars"]:
+        # Fancy indexing dong thoi lat va lon (broadcast). Chuoi
+        # `[:, lat_i][:, :, lon_i]` se ap index thu hai len mang DA bi cat -> sai.
+        arr = data[v][:, lat_i[:, None], lon_i[None, :]]   # (time, n_lat, n_lon)
+        hh = np.stack([arr[s:s + H].reshape(H, n_lat * n_lon).T
+                       for s in starts], axis=0)     # (W, V, H)
+        gg = np.stack([arr[s + H:s + H + F].reshape(F, n_lat * n_lon).T
+                       for s in starts], axis=0)     # (W, V, F)
+        hist[v] = hh
+        gt[v] = gg
+    la = np.repeat(lat[lat_i], n_lon)
+    lo = np.tile(lon[lon_i], n_lat)
+    ds.close()
+    return hist, gt, la, lo, starts
+
+
+def load_weather5k(root, cfg, max_units=None):
+    """Tra ve (hist_by_var, gt_by_var, lat, lon, starts, val_hist).
+
+    hist[v] (W, S, H), gt[v] (W, S, F), val_hist[v] (S, H) de fit alpha (L_pw).
+    `max_units` gioi han so tram lay mau, dung de chay thu nhanh.
+    """
+    test = np.load(_find(root, "test_2023.npz"), allow_pickle=True)
+    val = np.load(_find(root, "val_2022.npz"), allow_pickle=True)
+    variables = [str(v) for v in test["variables"]]
+    vix = {v: variables.index(v) for v in cfg["vars"]}
+    H, F = cfg["history_steps"], cfg["prediction_steps"]
+    T = test["data"].shape[1]
+    starts = [int(s) for s in np.linspace(0, T - H - F - 1, cfg["n_windows"])]
+
+    n_stations_full = test["data"].shape[0]
+    st_i = _even_indices(n_stations_full, max_units or 0)
+
+    hist, gt = {}, {}
+    for v in cfg["vars"]:
+        arr = test["data"][:, :, vix[v]][st_i]          # (S, time)
+        hist[v] = np.stack([arr[:, s:s + H] for s in starts], axis=0)
+        gt[v] = np.stack([arr[:, s + H:s + H + F] for s in starts], axis=0)
+    lat = test["latitude"][st_i]
+    lon = test["longitude"][st_i]
+
+    val_hist = {v: val["data"][:, :, vix[v]][st_i][:, -H:] for v in cfg["vars"]}
+    return hist, gt, lat, lon, starts, val_hist
+
+
+# ---------------------------------------------------------------------------
+# Vong lap chinh
+# ---------------------------------------------------------------------------
+
+def run_one_window(adapter, hist_w, gt_w, coarse_q_by_var, cfg, members, labels,
+                   alpha_by_unit, bg_hist, n_samples, n_coarse, k_physics,
+                   kernel_fine, downsample, weights, rng, seed, lat, lon,
+                   do_oracle=True):
+    """Chay 1 cua so: dung pool, cham diem, chon. Tra (metrics, moran, phys)."""
+    vars_ = cfg["vars"]
+    n_units = hist_w[vars_[0]].shape[0]
+    F = cfg["prediction_steps"]
+
+    # 1. quantile cho tung bien -> pool
+    q_pool, q_coarse = {}, {}
+    for v in vars_:
+        Q, levels = adapter.quantiles([hist_w[v][i] for i in range(n_units)], F)
+        q_pool[v] = Q
+        qc, _ = adapter.quantiles([hist_w[v][i][::downsample] for i in range(n_units)],
+                                  max(1, F // downsample))
+        q_coarse[v] = qc
+
+    u = tc.copula_u(n_samples - 1, F, rng)
+    pool = tc.build_pool_from_quantiles(q_pool, levels, n_samples, rng, u_shared=u)
+    uc = tc.copula_u(n_coarse - 1, max(1, F // downsample), rng)
+    coarse = tc.build_pool_from_quantiles(q_coarse, levels, n_coarse, rng, u_shared=uc)
+
+    # 2. nen du bao cum (median greedy) + muc lech lich su
+    bg_fore, ref_dev = {}, {}
+    for v in vars_:
+        bg_fore[v] = np.zeros((len(members), F))
+        for c, mem in enumerate(members):
+            bg_fore[v][c] = np.median(np.median(pool[v][mem], axis=1), axis=0)
+        rd = np.zeros(n_units)
+        for c, mem in enumerate(members):
+            bg_h = np.median(bg_hist[v][mem], axis=0)
+            rd[mem] = np.mean(np.abs(bg_hist[v][mem] - bg_h[None]), axis=1)
+        ref_dev[v] = rd
+
+    # 3. cham diem + chon cho tung don vi
+    # LUU Y: `greedy` (zero-shot) KHONG nam trong res. No la median cua pool
+    # (candidate cuoi), khong qua verifier, nen phai duoc ghi rieng. Neu de
+    # `greedy` trong res thi vong lap tong hop se ghi no HAI LAN (mot lan tu
+    # `greedy`, mot lan tu `res`) -> so sai.
+    methods = [m for m in tc.SELECTION_METHODS if m != "greedy"]
+    results = {m: {v: np.zeros((n_units, F)) for v in vars_} for m in methods}
+    greedy = {v: np.zeros((n_units, F)) for v in vars_}
+    for v in vars_:
+        greedy[v] = pool[v][:, -1]   # candidate cuoi = median = zero-shot
+
+    for i in range(n_units):
+        pu = {v: pool[v][i] for v in vars_}
+        cu = {v: coarse[v][i] for v in vars_}
+        bgf = {v: bg_fore[v][labels[i]] for v in vars_}
+        rdf = {v: ref_dev[v][i] for v in vars_}
+
+        if cfg["physics"] == "hydrostatic":
+            e_phys = np.array([tc.hydrostatic_score(pu["z500"][j], pu["z1000"][j],
+                                                    pu["t850"][j])
+                               for j in range(n_samples)])
+        else:
+            a = float(alpha_by_unit[i])
+            e_phys = np.array([tc.pw_score(pu["SLP"][j], pu["WND_RATE"][j], a)
+                               for j in range(n_samples)])
+
+        en = tc.compute_energies(pu, cu, e_phys, bgf, rdf, vars_,
+                                 kernel_fine=kernel_fine, downsample=downsample)
+        gt_i = {v: gt_w[v][i] for v in vars_} if do_oracle else None
+        sel = tc.select_indices(en, k_physics, n_samples, weights=weights,
+                                pool_for_oracle=pu if do_oracle else None,
+                                gt=gt_i)
+        for m, j in sel.items():
+            for v in vars_:
+                results[m][v][i] = pu[v][j]
+
+    # 4. metric: MSE per bien (don vi goc), Moran's I, |residual| physics
+    W, S0 = None, None
+    return results, greedy, pool
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--backbone", required=True, choices=list(BACKBONE_REGISTRY))
+    p.add_argument("--dataset", required=True, choices=list(DATASET_CFG))
+    p.add_argument("--data-root", default=".")
+    p.add_argument("--out-dir", default=".")
+    p.add_argument("--n-samples", type=int, default=20)
+    p.add_argument("--n-coarse", type=int, default=5)
+    p.add_argument("--k-physics", type=int, default=10,
+                   help="PRE-FILTER: giu top-K candidate thoa vat ly nhat (quyet dinh 3)")
+    p.add_argument("--kernel-fine", type=int, default=7)
+    p.add_argument("--downsample", type=int, default=4)
+    p.add_argument("--n-clusters", type=int, default=None)
+    p.add_argument("--k-neighbors", type=int, default=None)
+    p.add_argument("--n-windows", type=int, default=None)
+    p.add_argument("--max-units", type=int, default=None,
+                   help="gioi han so don vi lay mau (rai deu), dung de chay thu nhanh")
+    p.add_argument("--seeds", type=int, nargs="+", default=[0])
+    p.add_argument("--w-trend", type=float, default=1.0)
+    p.add_argument("--w-freq", type=float, default=1.0)
+    p.add_argument("--w-spatial", type=float, default=1.0)
+    p.add_argument("--tag", default=None, help="hau to ten file output")
+    args = p.parse_args(argv)
+
+    cfg = dict(DATASET_CFG[args.dataset])
+    for key, val in (("n_clusters", args.n_clusters), ("k_neighbors", args.k_neighbors),
+                     ("n_windows", args.n_windows)):
+        if val is not None:
+            cfg[key] = val
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    weights = tc.VerifierWeights(args.w_trend, args.w_freq, args.w_spatial)
+
+    print(f"=== {args.backbone} x {args.dataset} ===")
+    print(f"checkpoint : {BACKBONE_REGISTRY[args.backbone]['checkpoint']}")
+    print(f"api        : {BACKBONE_REGISTRY[args.backbone]['api']}")
+    print(f"vars       : {cfg['vars']}  physics={cfg['physics']}")
+    print(f"pre-filter : K={args.k_physics} / N={args.n_samples} (quyet dinh 3)")
+
+    t0 = time.time()
+    if args.dataset == "era5":
+        hist, gt, lat, lon, starts = load_era5(args.data_root, cfg, args.max_units)
+        val_hist = None
+    else:
+        hist, gt, lat, lon, starts, val_hist = load_weather5k(
+            args.data_root, cfg, args.max_units)
+
+    n_units = len(lat)
+    # Guard PHAI chay TRUOC clustering: so cum khong the lon hon so don vi
+    # (stride lon lam giam so don vi, va spectral clustering se raise).
+    if cfg["n_clusters"] > n_units:
+        print(f"[canh bao] n_clusters={cfg['n_clusters']} > n_units={n_units}; "
+              f"giam n_clusters xuong {max(2, n_units // 4)}.")
+        cfg["n_clusters"] = max(2, n_units // 4)
+    if cfg["k_neighbors"] >= n_units:
+        print(f"[canh bao] k_neighbors={cfg['k_neighbors']} >= n_units={n_units}; "
+              f"giam xuong {max(1, n_units - 1)}.")
+        cfg["k_neighbors"] = max(1, n_units - 1)
+    print(f"units={n_units} windows={len(starts)} clusters={cfg['n_clusters']} "
+          f"k={cfg['k_neighbors']}")
+
+    if args.dataset == "era5":
+        labels, members, W = grid_spectral_clusters(lat, lon, cfg["n_clusters"],
+                                                    cfg["k_neighbors"])
+        # alpha khong dung cho hydrostatic
+        alpha_by_unit = np.zeros(len(lat))
+    else:
+        labels, members, W = station_clusters(lat, lon, cfg["n_clusters"],
+                                              cfg["k_neighbors"])
+        alpha_by_unit = np.array([
+            tc.fit_alpha(val_hist["SLP"][i], val_hist["WND_RATE"][i])
+            for i in range(len(lat))
+        ])
+
+    adapter = get_adapter(args.backbone, context_len=cfg["history_steps"])
+    print("loading backbone...")
+    adapter.load()
+    print("loaded:", adapter.meta())
+
+    per_seed = {}
+    for seed in args.seeds:
+        rng = np.random.default_rng(seed)
+        acc = {m: {v: [] for v in cfg["vars"]}
+               for m in tc.SELECTION_METHODS}
+        for wi, s in enumerate(starts):
+            hist_w = {v: hist[v][wi] for v in cfg["vars"]}
+            gt_w = {v: gt[v][wi] for v in cfg["vars"]}
+            bg_hist = ({v: val_hist[v] for v in cfg["vars"]}
+                       if val_hist is not None
+                       else {v: hist_w[v] for v in cfg["vars"]})
+            res, greedy, pool = run_one_window(
+                adapter, hist_w, gt_w, None, cfg, members, labels,
+                alpha_by_unit, bg_hist, args.n_samples, args.n_coarse,
+                args.k_physics, args.kernel_fine, args.downsample, weights,
+                rng, seed, lat, lon, do_oracle=True)
+            for v in cfg["vars"]:
+                g = gt_w[v]
+                acc["greedy"][v].append(float(np.mean((greedy[v] - g) ** 2)))
+                for m in tc.SELECTION_METHODS:
+                    if m in res:
+                        acc[m][v].append(float(np.mean((res[m][v] - g) ** 2)))
+            print(f"  seed{seed} window {wi + 1}/{len(starts)} "
+                  f"({time.time() - t0:.0f}s)")
+        per_seed[seed] = {m: {v: float(np.mean(acc[m][v])) if acc[m][v] else None
+                              for v in cfg["vars"]}
+                          for m in tc.SELECTION_METHODS}
+
+
+
+    # ---- tong hop mean/std qua seed ----
+    methods = tc.SELECTION_METHODS
+    summary = {}
+    for m in methods:
+        summary[m] = {}
+        for v in cfg["vars"]:
+            vals = [per_seed[s][m][v] for s in args.seeds
+                    if per_seed[s][m][v] is not None]
+            summary[m][v] = (float(np.mean(vals)) if vals else None,
+                             float(np.std(vals)) if vals else None)
+
+    meta = adapter.meta()
+    out = {
+        "config": {
+            **meta,
+            "dataset": args.dataset,
+            "vars": cfg["vars"],
+            "physics": cfg["physics"],
+            "n_samples": args.n_samples,
+            "n_coarse": args.n_coarse,
+            "k_physics": args.k_physics,
+            "physics_role": "pre_filter",
+            "n_levels": len(DEFAULT_LEVELS),
+            "levels": DEFAULT_LEVELS,
+            "history_steps": cfg["history_steps"],
+            "prediction_steps": cfg["prediction_steps"],
+            "n_clusters": cfg["n_clusters"],
+            "k_neighbors": cfg["k_neighbors"],
+            "n_windows": len(starts),
+            "max_units": args.max_units,
+            "seeds": args.seeds,
+            "weights": weights.as_dict(),
+            "sigma_source": "TODO (xem DESIGN muc 11 Q3)",
+        },
+        "mse_per_var": {m: {v: summary[m][v][0] for v in cfg["vars"]}
+                        for m in methods},
+        "mse_std_per_var": {m: {v: summary[m][v][1] for v in cfg["vars"]}
+                            for m in methods},
+        "runtime_s": time.time() - t0,
+    }
+    tag = args.tag or f"{args.dataset}_{args.backbone}"
+    jpath = os.path.join(args.out_dir, f"main_{tag}.json")
+    with open(jpath, "w") as f:
+        json.dump(out, f, indent=2)
+
+    cpath = os.path.join(args.out_dir, f"main_{tag}.csv")
+    with open(cpath, "w") as f:
+        f.write("method," + ",".join(f"{v}_mean,{v}_std" for v in cfg["vars"]) + "\n")
+        for m in methods:
+            row = [m]
+            for v in cfg["vars"]:
+                mu, sd = summary[m][v]
+                row += ["" if mu is None else f"{mu:.6f}",
+                        "" if sd is None else f"{sd:.6f}"]
+            f.write(",".join(row) + "\n")
+
+    print(f"\n=== {args.dataset} | {args.backbone} | MSE (thap = tot) ===")
+    hdr = f"{'method':22s} " + " ".join(f"{v:>14s}" for v in cfg["vars"])
+    print(hdr)
+    for m in methods:
+        cells = []
+        for v in cfg["vars"]:
+            mu, sd = summary[m][v]
+            cells.append(f"{'--':>14s}" if mu is None else f"{mu:>14.4f}")
+        print(f"{m:22s} " + " ".join(cells))
+    print(f"\nsaved: {jpath}\n       {cpath}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
