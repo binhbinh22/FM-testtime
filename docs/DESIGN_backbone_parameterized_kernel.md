@@ -429,16 +429,46 @@ nằm ở khâu chọn, không phải ở pool.
 **(C) Đây là kết quả thất bại, và phải báo cáo là thất bại**, không được chỉnh cho đẹp. Nhưng đây
 mới là 1 cửa sổ / 66 ô / 1 seed, chưa đủ để kết luận cho paper.
 
-### 12.4 Ba hướng xử lý (chờ chủ dự án chốt)
+### 12.4 Tách hai vấn đề: pre-filter CÓ hại, nhưng bỏ nó CHƯA đủ
 
-1. **Bỏ pre-filter, để verifier chấm toàn bộ pool.** Rủi ro thấp, và có bằng chứng ủng hộ: `e_phys`
-   tương quan âm với MSE thật. Nhưng làm bản thảo sai ở `elsarticle-template-num.tex:365` (đang
-   hứa với người đọc là có pre-filter), nên phải sửa cả bản thảo.
+**(C) Số TÔI đo**, cùng setup 66 ô / 1 cửa sổ / 1 seed, chỉ đổi `--k-physics`:
+
+| Phương pháp | K=10 (có pre-filter) | K=20 (không lọc) | Đổi |
+|---|---|---|---|
+| greedy | 1 230 515 | 1 230 515 | (không đổi) |
+| bon_physics | 3 244 378 | 3 244 378 | (không đổi) |
+| trend | 2 028 876 | **1 329 592** | tốt hơn 34% |
+| frequency | 2 057 852 | **1 367 634** | tốt hơn 34% |
+| spatial (Ours) | 1 753 834 | **1 404 286** | tốt hơn 20% |
+| oracle | 796 704 | 796 704 | (không đổi) |
+
+Hai kết luận tách biệt:
+
+1. **Pre-filter có hại thật.** Bỏ lọc làm mọi hàng verifier tốt lên 20-34%. `bon_physics` và `oracle`
+   không đổi đúng như mong đợi (không phụ thuộc `keep`), nên đây là phép so sánh sạch.
+2. **Nhưng bỏ lọc CHƯA đủ.** Ngay cả khi chấm toàn bộ 20 candidate, `spatial` (1 404 286) vẫn **thua**
+   zero-shot (1 230 515) ở z500. Vậy ngoài pre-filter còn một vấn đề thứ hai ở chính composite
+   verifier: Spearman chỉ +0.247 với MSE thật là quá yếu để chọn đúng.
+
+Nghĩa là "sửa pre-filter" là điều kiện **cần** nhưng **chưa đủ**. Cần cả hai: bỏ/đổi pre-filter, và
+làm composite verifier mạnh hơn (hoặc chấp nhận rằng ở mẫu nhỏ này nó không thắng được zero-shot).
+
+**Cảnh báo về quy mô (C):** tất cả số ở mục 12 là **1 cửa sổ, 66 ô lưới, 1 seed**. Không đủ để kết
+luận cho paper. Phải chạy lại với đủ cửa sổ (3 cho ERA5), đủ ô (2048), nhiều seed (0,1,2) trước khi
+đưa bất kỳ kết luận nào vào bản thảo.
+
+### 12.5 Ba hướng xử lý (chờ chủ dự án chốt)
+
+1. **Bỏ pre-filter, để verifier chấm toàn bộ pool.** Có bằng chứng ủng hộ mạnh (mục 12.4). Nhưng làm
+   bản thảo sai ở `elsarticle-template-num.tex:365` (đang hứa với người đọc là có pre-filter), nên
+   phải sửa cả bản thảo.
 2. **Giữ pre-filter nhưng thêm số hạng chống-phẳng** (ví dụ phạt `std` thấp, như
    `activity_penalty` mà `physics_verifier.py:90` đã có sẵn). Trung thành với thiết kế paper hơn,
    nhưng thêm một siêu tham số nữa phải tune.
-3. **Chạy đủ lớn trước khi kết luận** (nhiều cửa sổ, nhiều seed, toàn bộ ô lưới). Có thể hiệu ứng
-   này biến mất ở mẫu lớn. Đây là hướng đúng về phương pháp luận, nhưng tốn compute.
+3. **Chạy đủ lớn trước khi kết luận** (nhiều cửa sổ, nhiều seed, toàn bộ ô lưới). Đây là hướng đúng
+   về phương pháp luận, và theo mục 12.4 thì **vẫn cần làm dù chọn 1 hay 2**, vì vấn đề thứ hai
+   (composite yếu) chưa được giải thích.
 
-**Đề xuất của người soạn:** làm hướng 3 trước (vì 66 ô/1 cửa sổ chưa đủ kết luận), đồng thời chuẩn
-bị sẵn code cho hướng 1 và 2 để chạy so sánh. Cần chủ dự án chốt.
+**Đề xuất của người soạn:** chạy hướng 3 ở quy mô đầy đủ (3 cửa sổ × 2048 ô × 3 seed, K=20 và K=10
+để so) trước khi quyết. Code đã sẵn sàng cho cả hai mức K. Cần chủ dự án chốt vì đây là thay đổi
+thiết kế so với bản thảo.
