@@ -183,22 +183,21 @@ def test_meta_chong_mislabel():
 
 @test
 def test_registry_du_4_backbone_va_dung_checkpoint():
-    assert set(BACKBONES) == {"timesfm2", "moirai2", "timesfm3", "chronos2"}, BACKBONES
-    assert BACKBONE_REGISTRY["timesfm2"]["checkpoint"] == "google/timesfm-2.0-500m-pytorch"
+    assert set(BACKBONES) == {"timesfm25", "moirai2", "timesfm3", "chronos2"}, BACKBONES
+    assert BACKBONE_REGISTRY["timesfm25"]["checkpoint"] == "google/timesfm-2.5-200m-pytorch"
     assert BACKBONE_REGISTRY["moirai2"]["checkpoint"] == "Salesforce/moirai-2.0-R-small"
     assert BACKBONE_REGISTRY["timesfm3"]["checkpoint"] == "google/timesfm-3.0-pytorch"
     assert BACKBONE_REGISTRY["chronos2"]["checkpoint"] == "amazon/chronos-2"
-    # TimesFM-2.0 phai duoc danh dau la API legacy (khac 3 model kia).
-    assert BACKBONE_REGISTRY["timesfm2"]["api"] == "legacy_v1"
-    assert all(BACKBONE_REGISTRY[b]["api"] == "quantile_head"
-               for b in ("moirai2", "timesfm3", "chronos2"))
+    # Quyet dinh 5: ca 4 backbone deu dung quantile head trong CUNG mot moi truong
+    # (TimesFM-2.5 thay TimesFM-2.0 von can python<=3.11 voi API legacy).
+    assert all(BACKBONE_REGISTRY[b]["api"] == "quantile_head" for b in BACKBONES)
     print("\n" + registry_table())
 
 
 @test
 def test_factory_tra_dung_lop():
     assert type(get_adapter("timesfm3")).__name__ == "TimesFM3Adapter"
-    assert type(get_adapter("timesfm2")).__name__ == "TimesFM2Adapter"
+    assert type(get_adapter("timesfm25")).__name__ == "TimesFM25Adapter"
     assert type(get_adapter("moirai2")).__name__ == "Moirai2Adapter"
     assert type(get_adapter("chronos2")).__name__ == "Chronos2Adapter"
     _expect_raise(ValueError, get_adapter, "khong_ton_tai")
@@ -251,6 +250,35 @@ def test_chronos2_real():
     print("  OK Chronos-2 that:", Q.shape, "levels", lv.tolist())
 
 
+def test_timesfm25_real():
+    """Kiem adapter TimesFM-2.5 voi model THAT. Tu skip neu khong tai duoc.
+
+    Quyet dinh 5: 2.5 thay 2.0. Test nay xac nhan 2.5 chay duoc trong CUNG
+    moi truong voi 3 model kia (khong can python<=3.11 nhu 2.0).
+    """
+    try:
+        import timesfm  # noqa: F401
+    except ImportError as e:
+        print(f"  SKIP: thieu timesfm ({e})")
+        return
+    if os.environ.get("FM_BACKBONES_SKIP_REAL") == "1":
+        print("  SKIP: FM_BACKBONES_SKIP_REAL=1")
+        return
+    try:
+        a = get_adapter("timesfm25", device="cpu", context_len=512, batch_size=4)
+        rng = np.random.default_rng(0)
+        ctx = [rng.normal(size=128).astype(np.float32) for _ in range(3)]
+        Q, lv = a.quantiles(ctx, horizon=24)
+    except Exception as e:  # noqa: BLE001
+        print(f"  SKIP: khong tai duoc TimesFM-2.5 ({type(e).__name__}: {e})")
+        return
+    assert Q.shape == (3, 24, 9), Q.shape
+    assert np.allclose(lv, DEFAULT_LEVELS), lv
+    diffs = np.diff(Q, axis=-1)
+    assert np.all(diffs >= -1e-4), f"quantile khong don dieu: min diff {diffs.min()}"
+    print("  OK TimesFM-2.5 that:", Q.shape, "levels", lv.tolist())
+
+
 # ---------------------------------------------------------------------------
 
 def main():
@@ -276,6 +304,7 @@ def main():
 
     print("\n=== test tich hop that (co the SKIP) ===")
     test_chronos2_real()
+    test_timesfm25_real()
 
     print(f"\n{n_pass} pass, {n_fail} fail")
     return 1 if n_fail else 0

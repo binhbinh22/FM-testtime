@@ -36,11 +36,11 @@ MEDIAN = 0.5
 
 # Checkpoint do chu du an chi dinh (verify ton tai tren HuggingFace 2026-11-30).
 BACKBONE_REGISTRY = {
-    "timesfm2": {
-        "checkpoint": "google/timesfm-2.0-500m-pytorch",
-        "api": "legacy_v1",
-        "env": "python<=3.11 + timesfm v1 (TimesFm legacy)",
-        "n_params": 498_828_960,
+    "timesfm25": {
+        "checkpoint": "google/timesfm-2.5-200m-pytorch",
+        "api": "quantile_head",
+        "env": 'pip install "timesfm[torch]"  (cung package voi timesfm3)',
+        "n_params": 200_000_000,
         "license": "apache-2.0",
     },
     "moirai2": {
@@ -218,77 +218,72 @@ class TimesFM3Adapter(BaseAdapter):
 
 
 # ---------------------------------------------------------------------------
-# TimesFM-2.0 (legacy v1 API - can python<=3.11)
+# TimesFM-2.5 (quantile head; cung package `timesfm` nhu 3.0)
 # ---------------------------------------------------------------------------
 
-class TimesFM2Adapter(BaseAdapter):
-    """TimesFM-2.0 qua API legacy `timesfm.TimesFm`.
+class TimesFM25Adapter(BaseAdapter):
+    """TimesFM-2.5 qua `timesfm.TimesFM_2p5_200M_torch`.
 
-    Verify 2026-11-30 (google-research/timesfm master, v1/src/timesfm/):
-      TimesFm(hparams=TimesFmHparams(...), checkpoint=TimesFmCheckpoint(...))
-      .forecast(inputs: list, freq: list[int]) -> (mean (B,H), full (B,H,1+n_q))
-      full[..., 0] = mean; full[..., 1+j] = quantile thu j theo self.quantiles.
+    Quyet dinh 5 cua chu du an (2026-11-30): thay TimesFM-2.0 bang TimesFM-2.5.
+    Ly do: 2.0 chi co API legacy `TimesFm` va can python<=3.11 (wheel timesfm
+    1.3.0 khai requires_python <3.12), nen no khong chay chung moi truong duoc
+    voi 3 model kia. 2.5 nam trong cung package `timesfm` nhu 3.0 nen ca 4
+    backbone chay duoc trong MOT moi truong.
 
-    Hparams cho checkpoint 2.0 theo model card:
-      input_patch_len=32, output_patch_len=128, num_layers=50, model_dims=1280,
-      use_positional_embedding=False.
+    Verify 2026-11-30 (timesfm==3.0.2, timesfm/timesfm_2p5/):
+      TimesFM_2p5_200M_torch.from_pretrained(model_id)
+      .compile(ForecastConfig(max_context, max_horizon, ...))
+      .forecast(horizon, inputs: list[np.ndarray]) -> (point (B,H), quantile (B,H,1+q))
+      TimesFM_2p5_200M_Definition.quantiles = [0.1 .. 0.9] (q=9)
+      => quantile co 10 cot: cot 0 = point, cot 1..9 = quantile theo thu tu tren.
     """
 
-    backbone = "timesfm2"
-    api = "legacy_v1"
-
-    # Theo model card google/timesfm-2.0-500m-pytorch (5 tham so co dinh).
-    INPUT_PATCH_LEN = 32
-    OUTPUT_PATCH_LEN = 128
-    NUM_LAYERS = 50
-    MODEL_DIMS = 1280
-    USE_POSITIONAL_EMBEDDING = False
+    backbone = "timesfm25"
+    api = "quantile_head"
 
     def _load(self):
         import timesfm  # noqa: PLC0415
+        # `TimesFM_2p5_200M_Definition` KHONG duoc re-export o `timesfm` top level
+        # (chi co TimesFM_2p5_200M_torch). Phai import tu module that.
+        from timesfm.timesfm_2p5.timesfm_2p5_base import (  # noqa: PLC0415
+            TimesFM_2p5_200M_Definition,
+        )
 
-        # v1 chon Jax neu import duoc, nen ep torch cho chac chan.
-        try:
-            from timesfm.timesfm_torch import TimesFmTorch as _TimesFm  # noqa: PLC0415
-        except Exception:  # noqa: BLE001
-            _TimesFm = timesfm.TimesFm
-
-        ctx_len = int(self.context_len or 512)
-        hparams = timesfm.TimesFmHparams(
-            backend="gpu" if self.device != "cpu" else "cpu",
+        ctx = int(self.context_len or 512)
+        self.model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(self.checkpoint)
+        self.model.compile(timesfm.ForecastConfig(
+            max_context=max(ctx, 512),
+            max_horizon=1024,
+            normalize_inputs=True,
+            use_continuous_quantile_head=False,
+            force_flip_invariance=True,
+            infer_is_positive=False,
+            fix_quantile_crossing=True,
             per_core_batch_size=int(self.batch_size),
-            horizon_len=128,  # se override moi lan forecast neu can
-            context_len=ctx_len,
-            input_patch_len=self.INPUT_PATCH_LEN,
-            output_patch_len=self.OUTPUT_PATCH_LEN,
-            num_layers=self.NUM_LAYERS,
-            model_dims=self.MODEL_DIMS,
-            use_positional_embedding=self.USE_POSITIONAL_EMBEDDING,
-        )
-        checkpoint = timesfm.TimesFmCheckpoint(
-            version="torch", huggingface_repo_id=self.checkpoint
-        )
-        self.model = _TimesFm(hparams=hparams, checkpoint=checkpoint)
-        self._levels_used = list(getattr(hparams, "quantiles", DEFAULT_LEVELS) or DEFAULT_LEVELS)
+        ))
+        # `quantiles` la dataclass field voi default_factory, nen phai lay tu INSTANCE
+        # chu khong phai tu class.
+        self.levels_model = list(TimesFM_2p5_200M_Definition().quantiles)
 
     def _quantiles_raw(self, contexts, horizon, levels):
-        if list(levels) != list(self._levels_used):
+        if list(levels) != list(self.levels_model):
             raise QuantileContractError(
-                f"[timesfm2] yeu cau levels {list(levels)} nhung model duoc khoi tao voi "
-                f"{self._levels_used}. Phai khoi tao lai voi dung `quantiles=`."
+                f"[timesfm25] yeu cau levels {list(levels)} nhung model co "
+                f"{self.levels_model}."
             )
-        _mean, full = self.model.forecast(
-            contexts, freq=[0] * len(contexts), forecast_context_len=self.context_len
-        )
-        full = np.asarray(full, dtype=np.float32)
-        # full (B, H, 1+n_q): cot 0 = mean, cot 1..n_q = quantile theo self._levels_used
-        if full.ndim != 3 or full.shape[2] != 1 + len(self._levels_used):
-            raise QuantileContractError(
-                f"[timesfm2] full forecast shape {full.shape} khong khop "
-                f"(B, H, {1 + len(self._levels_used)})."
-            )
-        Q = full[:, :horizon, 1:]
-        return Q, np.asarray(self._levels_used, dtype=float)
+        out = []
+        for start in range(0, len(contexts), self.batch_size):
+            chunk = contexts[start:start + self.batch_size]
+            _point, quant = self.model.forecast(horizon=int(horizon), inputs=list(chunk))
+            quant = np.asarray(quant, dtype=np.float32)   # (B, H, 1+q)
+            if quant.ndim != 3 or quant.shape[2] != 1 + len(self.levels_model):
+                raise QuantileContractError(
+                    f"[timesfm25] quantile shape {quant.shape} khong khop "
+                    f"(B, H, {1 + len(self.levels_model)})."
+                )
+            out.append(quant[:, :horizon, 1:])            # bo cot 0 (point)
+        Q = np.concatenate(out, axis=0)
+        return Q, np.asarray(self.levels_model, dtype=float)
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +408,7 @@ class Chronos2Adapter(BaseAdapter):
 # ---------------------------------------------------------------------------
 
 _ADAPTERS = {
-    "timesfm2": TimesFM2Adapter,
+    "timesfm25": TimesFM25Adapter,
     "moirai2": Moirai2Adapter,
     "timesfm3": TimesFM3Adapter,
     "chronos2": Chronos2Adapter,
