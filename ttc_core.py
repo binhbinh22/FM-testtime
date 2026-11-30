@@ -358,6 +358,67 @@ def physics_prefilter_report(en: UnitEnergies, k_physics: int) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Ablation: sinh cac bien the cua verifier
+# ---------------------------------------------------------------------------
+# Hai ho bien the, phuc vu hai bang khac nhau trong ban thao:
+#   - CUMULATIVE (bang kien truc): cong don dan tung thanh phan.
+#     greedy -> bon_physics -> trend -> frequency -> spatial
+#   - LEAVE-ONE-OUT (bang tab:ablation_verifier): bo tung thanh phan khoi cau
+#     hinh day du. Ban thao da hua voi nguoi doc la lam kieu nay
+#     (elsarticle-template-num.tex:399 "in turn remove ...").
+# Ca hai deu duoc sinh tu CUNG mot pool + cung mot pre-filter.
+
+CUMULATIVE_VARIANTS = [
+    ("bon_physics", {"trend": 0.0, "freq": 0.0, "spatial": 0.0}, True),
+    ("trend", {"trend": 1.0, "freq": 0.0, "spatial": 0.0}, True),
+    ("frequency", {"trend": 1.0, "freq": 1.0, "spatial": 0.0}, True),
+    ("spatial", {"trend": 1.0, "freq": 1.0, "spatial": 1.0}, True),
+]
+
+LEAVE_ONE_OUT_VARIANTS = [
+    ("full", {"trend": 1.0, "freq": 1.0, "spatial": 1.0}, True),
+    ("wo_trend", {"trend": 0.0, "freq": 1.0, "spatial": 1.0}, True),
+    ("wo_freq", {"trend": 1.0, "freq": 0.0, "spatial": 1.0}, True),
+    ("wo_spatial", {"trend": 1.0, "freq": 1.0, "spatial": 0.0}, True),
+    ("wo_physics_filter", {"trend": 1.0, "freq": 1.0, "spatial": 1.0}, False),
+]
+
+
+def select_variants(en: UnitEnergies, n_candidates: int, k_physics: int,
+                    variants=None, rng=None) -> dict:
+    """Sinh nhieu bien the lua chon tren cung mot pool.
+
+    variants: danh sach (ten, trong_so, dung_pre_filter). Mac dinh = leave-one-out
+    (dung cho bang tab:ablation_verifier). Truyen CUMULATIVE_VARIANTS cho bang
+    kien truc.
+
+    Them hai hang dac biet luon duoc tinh:
+      - "bon_physics": argmin e_phys tren TOAN pool (khong loc, vi chinh no la
+        tieu chi vat ly). Day la baseline "Best-of-N + physics".
+      - "random_selection": chon deu ngau nhien trong pool da loc. Day la hang
+        chong phan bien "chi can sample nhieu la du"; KHONG duoc bo.
+    """
+    en = en.znormalize() if en.z_trend is None else en
+    k = int(max(1, min(k_physics, n_candidates)))
+    keep = np.argsort(en.e_phys)[:k]
+    full = np.arange(n_candidates)
+
+    def pick(energy, allowed):
+        return int(allowed[int(np.argmin(energy[allowed]))])
+
+    out = {"bon_physics": int(np.argmin(en.e_phys))}
+    for item in (variants if variants is not None else LEAVE_ONE_OUT_VARIANTS):
+        name, w, use_filter = item
+        allowed = keep if use_filter else full
+        energy = (w["trend"] * en.z_trend + w["freq"] * en.z_freq
+                  + w["spatial"] * en.z_spatial)
+        out[name] = pick(energy, allowed)
+    if rng is not None:
+        out["random_selection"] = int(rng.choice(keep))
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Moran's I (nhat quan khong gian)
 # ---------------------------------------------------------------------------
 

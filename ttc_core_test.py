@@ -370,6 +370,96 @@ def test_znormalize_goi_mot_lan():
 
 
 # ---------------------------------------------------------------------------
+# Ablation: select_variants
+# ---------------------------------------------------------------------------
+
+@test
+def test_select_variants_leave_one_out_du_hang():
+    pool, coarse, bg, ref, e_phys, vars_ = _toy_unit(n=8)
+    en = tc.compute_energies(pool, coarse, e_phys, bg, ref, vars_,
+                             kernel_fine=7, downsample=4)
+    sel = tc.select_variants(en, n_candidates=8, k_physics=4,
+                             rng=np.random.default_rng(0))
+    expected = {"bon_physics", "full", "wo_trend", "wo_freq", "wo_spatial",
+                "wo_physics_filter", "random_selection"}
+    assert set(sel) == expected, set(sel)
+
+
+@test
+def test_wo_physics_filter_duoc_chon_ngoai_topk():
+    """Hang 'wo physics filter' PHAI duoc phep chon ngoai top-K.
+
+    Day la y nghia cua no: verifier chấm toan bo N_A candidate thay vi chi K_A
+    survivor. Neu no cung bi loc thi hang nay vo nghia.
+    """
+    pool, coarse, bg, ref, _e, vars_ = _toy_unit(n=8)
+    e_phys = np.array([0., 1., 2., 3., 4., 5., 6., 100.])
+    en = tc.compute_energies(pool, coarse, e_phys, bg, ref, vars_,
+                             kernel_fine=7, downsample=4)
+    # chi spatial quyet dinh, va candidate tot nhat (index 7) NGOAI top-3 vat ly
+    en.z_trend = np.zeros(8); en.z_freq = np.zeros(8)
+    en.z_spatial = np.array([9., 8., 7., 6., 5., 4., 3., 0.])
+    sel = tc.select_variants(en, n_candidates=8, k_physics=3,
+                             variants=tc.LEAVE_ONE_OUT_VARIANTS,
+                             rng=np.random.default_rng(0))
+    assert sel["wo_physics_filter"] == 7, sel
+    assert sel["full"] in {0, 1, 2}, sel
+
+
+@test
+def test_cumulative_variants_cong_don():
+    pool, coarse, bg, ref, _e, vars_ = _toy_unit(n=8)
+    e_phys = np.zeros(8)
+    en = tc.compute_energies(pool, coarse, e_phys, bg, ref, vars_,
+                             kernel_fine=7, downsample=4)
+    # Moi thanh phan co mot vi tri toi uu KHAC NHAU, va bien do du lon de
+    # khong hoa diem khi cong don (neu hoa, argmin lay vi tri dau -> de nham).
+    en.z_trend = np.array([0., 0., 0., 0., 0., 0., 0., -5.0])     # thich 7
+    en.z_freq = np.array([0., -20.0, 0., 0., 0., 0., 0., 0.])     # thich 1
+    en.z_spatial = np.array([0., 0., -100.0, 0., 0., 0., 0., 0.])  # thich 2
+    sel = tc.select_variants(en, n_candidates=8, k_physics=8,
+                             variants=tc.CUMULATIVE_VARIANTS,
+                             rng=np.random.default_rng(0))
+    assert sel["trend"] == 7, sel        # chi trend
+    assert sel["frequency"] == 1, sel    # +freq
+    assert sel["spatial"] == 2, sel      # +spatial
+
+
+@test
+def test_random_selection_nam_trong_keep():
+    pool, coarse, bg, ref, _e, vars_ = _toy_unit(n=10)
+    e_phys = np.arange(10, dtype=float)   # top-3 = {0,1,2}
+    en = tc.compute_energies(pool, coarse, e_phys, bg, ref, vars_,
+                             kernel_fine=7, downsample=4)
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        sel = tc.select_variants(en, n_candidates=10, k_physics=3, rng=rng)
+        assert sel["random_selection"] in {0, 1, 2}, sel
+    # khong truyen rng -> khong co hang random
+    sel2 = tc.select_variants(en, n_candidates=10, k_physics=3)
+    assert "random_selection" not in sel2
+
+
+@test
+def test_random_selection_khac_verifier():
+    """Hang random phai la control THAT: no khong duoc trung verifier moi lan."""
+    pool, coarse, bg, ref, _e, vars_ = _toy_unit(n=10)
+    e_phys = np.zeros(10)
+    en = tc.compute_energies(pool, coarse, e_phys, bg, ref, vars_,
+                             kernel_fine=7, downsample=4)
+    en.z_trend = np.zeros(10); en.z_freq = np.zeros(10)
+    en.z_spatial = np.linspace(0, 9, 10)   # verifier luon chon 0
+    picks = set()
+    rng = np.random.default_rng(1)
+    for _ in range(30):
+        sel = tc.select_variants(en, n_candidates=10, k_physics=10,
+                                 variants=tc.CUMULATIVE_VARIANTS, rng=rng)
+        assert sel["spatial"] == 0
+        picks.add(sel["random_selection"])
+    assert len(picks) > 1, f"random khong doi: {picks}"
+
+
+# ---------------------------------------------------------------------------
 # Moran's I
 # ---------------------------------------------------------------------------
 

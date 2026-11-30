@@ -120,6 +120,65 @@ def station_clusters(lat, lon, n_clusters, k_neighbors, seed=0):
     return labels, members, W
 
 
+def cluster_units(lat, lon, n_clusters, k_neighbors, method="spectral",
+                  dataset="era5", seed=0):
+    """Gom cum theo `method`, tra (labels, members, W).
+
+    `method` phuc vu bang clustering (tab:ablation_clustering). Bản thảo liet ke
+    4 cach; `physiographic` (toa do + do cao + dia hinh) CHUA co du lieu do cao
+    trong repo, nen hien raise ro rang thay vi lang le tra ve ket qua sai.
+
+    W (do thi kNN Gaussian) luon duoc tinh de dung cho E_spatial / Moran's I,
+    doc lap voi cach gom cum.
+    """
+    labels = None
+    if method == "spectral":
+        if dataset == "era5":
+            labels, members, W = grid_spectral_clusters(lat, lon, n_clusters,
+                                                        k_neighbors, seed=seed)
+            return labels, members, W
+        return station_clusters(lat, lon, n_clusters, k_neighbors, seed=seed)
+
+    # Cac cach con lai: tinh W truoc, roi gom cum theo toa do.
+    D = _haversine_matrix(lat, lon)
+    V = D.shape[0]
+    knn = np.sort(D, axis=1)[:, 1:k_neighbors + 1]
+    sigma = float(np.median(knn)) + 1e-9
+    Wfull = np.exp(-D ** 2 / (2 * sigma ** 2))
+    idx = np.argsort(D, axis=1)[:, 1:k_neighbors + 1]
+    mask = np.zeros_like(Wfull)
+    mask[np.repeat(np.arange(V), k_neighbors), idx.reshape(-1)] = 1.0
+    mask = np.maximum(mask, mask.T)
+    W = Wfull * mask
+
+    if method == "kmeans":
+        # k-means tren toa do 3D don vi (tranh giai NaN o hai cuc)
+        from datasets.weather5k.station_clustering import latlon_to_unit_xyz
+        from sklearn.cluster import KMeans
+        X = latlon_to_unit_xyz(lat, lon)
+        labels = KMeans(n_clusters=n_clusters, n_init=10,
+                        random_state=seed).fit_predict(X)
+    elif method == "knn":
+        # gom tho: vung lan can cuc bo (BFS region-growing), khong dung eigenvector.
+        # Tra ve (labels, S) - phai unpack.
+        from datasets.weather5k.station_clustering import naive_knn_grouping
+        labels, _S_knn = naive_knn_grouping(lat, lon, n_clusters,
+                                            k_neighbors=k_neighbors, seed=seed)
+    elif method == "physiographic":
+        raise NotImplementedError(
+            "phuong phap 'physiographic' (toa do + do cao + dia hinh) can du lieu "
+            "do cao, hien KHONG co trong repo. Xem docs/DESIGN... muc 3.7: ban thao "
+            "liet ke 4 cach gom cum, trong do hang thu 4 la physiographic. Phai bo "
+            "sung du lieu do cao hoac sua ban thao cho khop."
+        )
+    else:
+        raise ValueError(f"cluster method khong ho tro: {method}")
+
+    labels = np.asarray(labels).reshape(-1)
+    members = [np.where(labels == c)[0] for c in range(n_clusters)]
+    return labels, members, W
+
+
 # ---------------------------------------------------------------------------
 # Nap du lieu
 # ---------------------------------------------------------------------------
@@ -235,8 +294,12 @@ def load_weather5k(root, cfg, max_units=None):
 def run_one_window(adapter, hist_w, gt_w, coarse_q_by_var, cfg, members, labels,
                    alpha_by_unit, bg_hist, n_samples, n_coarse, k_physics,
                    kernel_fine, downsample, weights, rng, seed, lat, lon,
-                   do_oracle=True):
-    """Chay 1 cua so: dung pool, cham diem, chon. Tra (metrics, moran, phys)."""
+                   do_oracle=True, ablation="leave_one_out"):
+    """Chay 1 cua so: dung pool, cham diem, chon. Tra (results, greedy, pool).
+
+    ablation: "leave_one_out" (mac dinh, cho bang tab:ablation_verifier) hoac
+    "cumulative" (cho bang kien truc). Ca hai dung CUNG pool + CUNG pre-filter.
+    """
     vars_ = cfg["vars"]
     n_units = hist_w[vars_[0]].shape[0]
     F = cfg["prediction_steps"]
@@ -273,7 +336,11 @@ def run_one_window(adapter, hist_w, gt_w, coarse_q_by_var, cfg, members, labels,
     # `greedy` trong res thi vong lap tong hop se ghi no HAI LAN (mot lan tu
     # `greedy`, mot lan tu `res`) -> so sai.
     methods = [m for m in tc.SELECTION_METHODS if m != "greedy"]
-    results = {m: {v: np.zeros((n_units, F)) for v in vars_} for m in methods}
+    variants = (tc.CUMULATIVE_VARIANTS if ablation == "cumulative"
+                else tc.LEAVE_ONE_OUT_VARIANTS)
+    variant_names = [n for n, _w, _f in variants]
+    all_rows = methods + [n for n in variant_names if n not in methods] + ["random_selection"]
+    results = {m: {v: np.zeros((n_units, F)) for v in vars_} for m in all_rows}
     greedy = {v: np.zeros((n_units, F)) for v in vars_}
     for v in vars_:
         greedy[v] = pool[v][:, -1]   # candidate cuoi = median = zero-shot
@@ -296,15 +363,20 @@ def run_one_window(adapter, hist_w, gt_w, coarse_q_by_var, cfg, members, labels,
         en = tc.compute_energies(pu, cu, e_phys, bgf, rdf, vars_,
                                  kernel_fine=kernel_fine, downsample=downsample)
         gt_i = {v: gt_w[v][i] for v in vars_} if do_oracle else None
+        # (a) 5 hang cua bang main (bon_physics, trend, frequency, spatial, oracle)
         sel = tc.select_indices(en, k_physics, n_samples, weights=weights,
                                 pool_for_oracle=pu if do_oracle else None,
                                 gt=gt_i)
+        # (b) cac hang ablation (leave-one-out hoac cumulative) + random control
+        sel.update(tc.select_variants(en, n_candidates=n_samples, k_physics=k_physics,
+                                      variants=variants, rng=rng))
         for m, j in sel.items():
+            if m not in results:
+                continue
             for v in vars_:
                 results[m][v][i] = pu[v][j]
 
     # 4. metric: MSE per bien (don vi goc), Moran's I, |residual| physics
-    W, S0 = None, None
     return results, greedy, pool
 
 
@@ -331,6 +403,13 @@ def main(argv=None):
     p.add_argument("--w-freq", type=float, default=1.0)
     p.add_argument("--w-spatial", type=float, default=1.0)
     p.add_argument("--tag", default=None, help="hau to ten file output")
+    p.add_argument("--ablation", default="leave_one_out",
+                   choices=["leave_one_out", "cumulative"],
+                   help="kieu bang ablation: leave_one_out (tab:ablation_verifier) "
+                        "hoac cumulative (bang kien truc)")
+    p.add_argument("--cluster-method", default="spectral",
+                   choices=["spectral", "kmeans", "knn", "physiographic"],
+                   help="cach gom cum (bang clustering)")
     args = p.parse_args(argv)
 
     cfg = dict(DATASET_CFG[args.dataset])
@@ -370,14 +449,13 @@ def main(argv=None):
     print(f"units={n_units} windows={len(starts)} clusters={cfg['n_clusters']} "
           f"k={cfg['k_neighbors']}")
 
+    labels, members, W = cluster_units(lat, lon, cfg["n_clusters"],
+                                      cfg["k_neighbors"], args.cluster_method,
+                                      args.dataset)
     if args.dataset == "era5":
-        labels, members, W = grid_spectral_clusters(lat, lon, cfg["n_clusters"],
-                                                    cfg["k_neighbors"])
         # alpha khong dung cho hydrostatic
         alpha_by_unit = np.zeros(len(lat))
     else:
-        labels, members, W = station_clusters(lat, lon, cfg["n_clusters"],
-                                              cfg["k_neighbors"])
         alpha_by_unit = np.array([
             tc.fit_alpha(val_hist["SLP"][i], val_hist["WND_RATE"][i])
             for i in range(len(lat))
@@ -403,7 +481,7 @@ def main(argv=None):
                 adapter, hist_w, gt_w, None, cfg, members, labels,
                 alpha_by_unit, bg_hist, args.n_samples, args.n_coarse,
                 args.k_physics, args.kernel_fine, args.downsample, weights,
-                rng, seed, lat, lon, do_oracle=True)
+                rng, seed, lat, lon, do_oracle=True, ablation=args.ablation)
             for v in cfg["vars"]:
                 g = gt_w[v]
                 acc["greedy"][v].append(float(np.mean((greedy[v] - g) ** 2)))
