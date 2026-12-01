@@ -75,7 +75,7 @@ def _run(ablation, n_units=24):
 @test
 def test_leave_one_out_du_6_hang_theo_ban_thao():
     """Ban thao hua leave-one-out voi 5 hang + random control (muc 3.7)."""
-    res, _greedy, _pool = _run("leave_one_out")
+    res, _greedy, _pool, _sf = _run("leave_one_out")
     assert "full" in res, sorted(res)
     assert "__timing__" in res, sorted(res)
     assert "wo_trend" in res and "wo_freq" in res and "wo_spatial" in res, sorted(res)
@@ -87,7 +87,7 @@ def test_leave_one_out_du_6_hang_theo_ban_thao():
 
 @test
 def test_cumulative_du_5_hang_kien_truc():
-    res, _greedy, _pool = _run("cumulative")
+    res, _greedy, _pool, _sf = _run("cumulative")
     for row in ("bon_physics", "trend", "frequency", "spatial"):
         assert row in res, (row, sorted(res))
     assert "random_selection" in res, sorted(res)
@@ -98,14 +98,14 @@ def test_cumulative_du_5_hang_kien_truc():
 def test_bang_main_luon_co_5_hang():
     """Du chon kieu ablation nao, 5 hang cua bang main phai luon co."""
     for ab in ("leave_one_out", "cumulative"):
-        res, _g, _p = _run(ab)
+        res, _g, _p, _sf = _run(ab)
         for row in ("bon_physics", "trend", "frequency", "spatial", "oracle"):
             assert row in res, (ab, row, sorted(res))
 
 
 @test
 def test_moi_hang_dung_shape():
-    res, greedy, pool = _run("leave_one_out")
+    res, greedy, pool, sel_field = _run("leave_one_out")
     cfg = rm.DATASET_CFG["era5"]
     n_units, F = greedy[cfg["vars"][0]].shape
     for m, per_var in res.items():
@@ -117,6 +117,14 @@ def test_moi_hang_dung_shape():
     assert "__timing__" in res, "thieu __timing__"
     for k in ("backbone_s", "verifier_s", "verifier_s_per_sample"):
         assert k in res["__timing__"], k
+    # sel_field phai co du moi hang + greedy, de tinh Moran's I / physics residual
+    for m in list(res.keys()):
+        if m == "__timing__":
+            continue
+        assert m in sel_field, m
+        for v in cfg["vars"]:
+            assert sel_field[m][v].shape == (n_units, F), (m, v)
+    assert "greedy" in sel_field, "thieu greedy trong sel_field"
 
 
 @test
@@ -126,8 +134,8 @@ def test_cumulative_va_leave_one_out_dung_chung_pool():
     Day la dieu kien de bang kien truc va bang leave-one-out so sanh duoc: cung
     pool, cung pre-filter, chi khac luat chon.
     """
-    a, _g1, pool_a = _run("leave_one_out")
-    b, _g2, pool_b = _run("cumulative")
+    a, _g1, pool_a, _sf1 = _run("leave_one_out")
+    b, _g2, pool_b, _sf2 = _run("cumulative")
     assert np.allclose(pool_a["z500"], pool_b["z500"]), "pool khac nhau!"
     for row in ("bon_physics", "trend", "frequency", "spatial", "oracle"):
         assert np.allclose(a[row]["z500"], b[row]["z500"]), row

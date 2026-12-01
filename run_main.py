@@ -205,9 +205,10 @@ def _even_indices(n, target):
 
 
 def load_era5(root, cfg, max_units=None):
-    """Tra ve (hist_by_var, gt_by_var, lat, lon, starts).
+    """Tra ve (hist_by_var, gt_by_var, lat, lon, starts, grid_shape).
 
     hist[v] shape (n_windows, n_units, history_steps), gt[v] (n_windows, n_units, pred).
+    `grid_shape = (n_lat, n_lon)` de dung lai truong 2D cho Moran's I.
     `max_units` gioi han so o luoi lay mau (rai deu theo ca lat lan lon), dung de
     chay thu nhanh. Mac dinh None = dung toan bo luoi 32x64.
     """
@@ -255,7 +256,7 @@ def load_era5(root, cfg, max_units=None):
     la = np.repeat(lat[lat_i], n_lon)
     lo = np.tile(lon[lon_i], n_lat)
     ds.close()
-    return hist, gt, la, lo, starts
+    return hist, gt, la, lo, starts, (n_lat, n_lon)
 
 
 def load_weather5k(root, cfg, max_units=None):
@@ -284,7 +285,8 @@ def load_weather5k(root, cfg, max_units=None):
     lon = test["longitude"][st_i]
 
     val_hist = {v: val["data"][:, :, vix[v]][st_i][:, -H:] for v in cfg["vars"]}
-    return hist, gt, lat, lon, starts, val_hist
+    # Tram la diem roi rac -> khong co luoi 2D; Moran's I dung do thi kNN W.
+    return hist, gt, lat, lon, starts, val_hist, None
 
 
 # ---------------------------------------------------------------------------
@@ -295,7 +297,7 @@ def run_one_window(adapter, hist_w, gt_w, coarse_q_by_var, cfg, members, labels,
                    alpha_by_unit, bg_hist, n_samples, n_coarse, k_physics,
                    kernel_fine, downsample, weights, rng, seed, lat, lon,
                    do_oracle=True, ablation="leave_one_out"):
-    """Chay 1 cua so: dung pool, cham diem, chon. Tra (results, greedy, pool).
+    """Chay 1 cua so: dung pool, cham diem, chon. Tra (results, greedy, pool, sel_field).
 
     ablation: "leave_one_out" (mac dinh, cho bang tab:ablation_verifier) hoac
     "cumulative" (cho bang kien truc). Ca hai dung CUNG pool + CUNG pre-filter.
@@ -354,6 +356,11 @@ def run_one_window(adapter, hist_w, gt_w, coarse_q_by_var, cfg, members, labels,
     for v in vars_:
         greedy[v] = pool[v][:, -1]   # candidate cuoi = median = zero-shot
 
+    # Luu truong da chon + chi so da chon de tinh Moran's I va physics residual.
+    sel_field = {m: {v: np.zeros((n_units, F), np.float32) for v in vars_}
+                 for m in list(results) + ["greedy"]}
+    sel_idx = {m: np.zeros(n_units, dtype=int) for m in results}
+
     verifier_s = 0.0
     for i in range(n_units):
         pu = {v: pool[v][i] for v in vars_}
@@ -386,6 +393,11 @@ def run_one_window(adapter, hist_w, gt_w, coarse_q_by_var, cfg, members, labels,
                 continue
             for v in vars_:
                 results[m][v][i] = pu[v][j]
+            sel_idx[m][i] = j
+            for v in vars_:
+                sel_field[m][v][i] = pu[v][j]
+        for v in vars_:
+            sel_field["greedy"][v][i] = greedy[v][i]
         verifier_s += time.time() - t_ver
 
     # 4. metric: MSE per bien (don vi goc), Moran's I, |residual| physics
@@ -398,7 +410,7 @@ def run_one_window(adapter, hist_w, gt_w, coarse_q_by_var, cfg, members, labels,
         "verifier_s_per_sample": float(verifier_s / max(1, n_units)),
         "backbone_s_per_sample": float(backbone_s / max(1, n_units)),
     }
-    return results, greedy, pool
+    return results, greedy, pool, sel_field
 
 
 def main(argv=None):
@@ -450,10 +462,10 @@ def main(argv=None):
 
     t0 = time.time()
     if args.dataset == "era5":
-        hist, gt, lat, lon, starts = load_era5(args.data_root, cfg, args.max_units)
+        hist, gt, lat, lon, starts, grid_shape = load_era5(args.data_root, cfg, args.max_units)
         val_hist = None
     else:
-        hist, gt, lat, lon, starts, val_hist = load_weather5k(
+        hist, gt, lat, lon, starts, val_hist, grid_shape = load_weather5k(
             args.data_root, cfg, args.max_units)
 
     n_units = len(lat)
@@ -489,6 +501,8 @@ def main(argv=None):
 
     per_seed = {}
     timing_per_seed = {}
+    moran_seed = {}
+    phys_seed = {}
     # Cac hang = 5 hang bang main + cac hang ablation cua kieu dang chon.
     variants = (tc.CUMULATIVE_VARIANTS if args.ablation == "cumulative"
                 else tc.LEAVE_ONE_OUT_VARIANTS)
@@ -499,6 +513,8 @@ def main(argv=None):
     for seed in args.seeds:
         rng = np.random.default_rng(seed)
         acc = {m: {v: [] for v in cfg["vars"]} for m in rows}
+        moran_acc = {m: [] for m in ["greedy"] + rows}
+        phys_acc = {m: [] for m in ["greedy"] + rows}
         tacc = []
         for wi, s in enumerate(starts):
             hist_w = {v: hist[v][wi] for v in cfg["vars"]}
@@ -506,12 +522,28 @@ def main(argv=None):
             bg_hist = ({v: val_hist[v] for v in cfg["vars"]}
                        if val_hist is not None
                        else {v: hist_w[v] for v in cfg["vars"]})
-            res, greedy, pool = run_one_window(
+            res, greedy, pool, sel_field = run_one_window(
                 adapter, hist_w, gt_w, None, cfg, members, labels,
                 alpha_by_unit, bg_hist, args.n_samples, args.n_coarse,
                 args.k_physics, args.kernel_fine, args.downsample, weights,
                 rng, seed, lat, lon, do_oracle=True, ablation=args.ablation)
             tacc.append(res.pop("__timing__", {}))
+
+            # Moran's I (nhat quan khong gian) + |residual| physics, moi hang.
+            # W la do thi kNN tren toa do (luoi hoac tram), S0 = tong trong so.
+            S0_g = float(W.sum())
+            for m in ["greedy"] + rows:
+                fld = sel_field.get(m)
+                if fld is None:
+                    continue
+                vals = []
+                for v in cfg["vars"]:
+                    f2d = np.asarray(fld[v], float)      # (n_units, F)
+                    vals.append(tc.field_moran(f2d, W, S0_g))
+                moran_acc[m].append(float(np.mean(vals)))
+                if cfg["physics"] == "hydrostatic":
+                    rr = tc.hydrostatic_residual(fld["z500"], fld["z1000"], fld["t850"])
+                    phys_acc[m].append(float(np.mean(np.abs(rr))))
             for v in cfg["vars"]:
                 g = gt_w[v]
                 acc["greedy"][v].append(float(np.mean((greedy[v] - g) ** 2)))
@@ -523,6 +555,10 @@ def main(argv=None):
         per_seed[seed] = {m: {v: float(np.mean(acc[m][v])) if acc[m][v] else None
                               for v in cfg["vars"]}
                           for m in ["greedy"] + rows}
+        moran_seed[seed] = {m: (float(np.mean(moran_acc[m])) if moran_acc[m] else None)
+                            for m in ["greedy"] + rows}
+        phys_seed[seed] = {m: (float(np.mean(phys_acc[m])) if phys_acc[m] else None)
+                           for m in ["greedy"] + rows}
         # latency: trung binh qua cac cua so (moi cua so do 1 lan)
         timing_per_seed[seed] = {
             k: (float(np.mean([t[k] for t in tacc if k in t])) if tacc else None)
@@ -579,6 +615,18 @@ def main(argv=None):
             "note": "verifier_s = search overhead (tuyen tinh theo N); "
                     "backbone_s = forward (hang so theo N voi quantile head)",
         },
+        "moran_I": {m: float(np.mean([moran_seed[s][m] for s in args.seeds
+                                       if moran_seed[s][m] is not None]))
+                    if any(moran_seed[s][m] is not None for s in args.seeds) else None
+                    for m in methods},
+        "moran_I_std": {m: float(np.std([moran_seed[s][m] for s in args.seeds
+                                         if moran_seed[s][m] is not None]))
+                        if any(moran_seed[s][m] is not None for s in args.seeds) else None
+                        for m in methods},
+        "phys_residual_abs_mean": {m: float(np.mean([phys_seed[s][m] for s in args.seeds
+                                                     if phys_seed[s][m] is not None]))
+                                   if any(phys_seed[s][m] is not None for s in args.seeds) else None
+                                   for m in methods},
         "ablation_mode": args.ablation,
         "cluster_method": args.cluster_method,
         "runtime_s": time.time() - t0,
@@ -590,13 +638,19 @@ def main(argv=None):
 
     cpath = os.path.join(args.out_dir, f"main_{tag}.csv")
     with open(cpath, "w") as f:
-        f.write("method," + ",".join(f"{v}_mean,{v}_std" for v in cfg["vars"]) + "\n")
+        f.write("method," + ",".join(f"{v}_mean,{v}_std" for v in cfg["vars"])
+                + ",moran_mean,phys_resid_mean\n")
         for m in methods:
             row = [m]
             for v in cfg["vars"]:
                 mu, sd = summary[m][v]
                 row += ["" if mu is None else f"{mu:.6f}",
                         "" if sd is None else f"{sd:.6f}"]
+            mo = np.mean([moran_seed[s][m] for s in args.seeds
+                          if moran_seed[s][m] is not None] or [float("nan")])
+            ph = np.mean([phys_seed[s][m] for s in args.seeds
+                          if phys_seed[s][m] is not None] or [float("nan")])
+            row += [f"{mo:.4f}", f"{ph:.4f}"]
             f.write(",".join(row) + "\n")
 
     print(f"\n=== {args.dataset} | {args.backbone} | MSE (thap = tot) ===")
@@ -607,7 +661,9 @@ def main(argv=None):
         for v in cfg["vars"]:
             mu, sd = summary[m][v]
             cells.append(f"{'--':>14s}" if mu is None else f"{mu:>14.4f}")
-        print(f"{m:22s} " + " ".join(cells))
+        mo = np.mean([moran_seed[s][m] for s in args.seeds
+                      if moran_seed[s][m] is not None] or [float("nan")])
+        print(f"{m:22s} " + " ".join(cells) + f"   moran={mo:7.4f}")
     print(f"\nsaved: {jpath}\n       {cpath}")
     return 0
 
