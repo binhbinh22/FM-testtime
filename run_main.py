@@ -512,7 +512,9 @@ def main(argv=None):
 
     for seed in args.seeds:
         rng = np.random.default_rng(seed)
-        acc = {m: {v: [] for v in cfg["vars"]} for m in rows}
+        # `greedy` phai nam trong acc: no duoc ghi rieng (khong qua verifier) va
+        # cung duoc dua vao per_seed/summary nhu moi hang khac.
+        acc = {m: {v: [] for v in cfg["vars"]} for m in ["greedy"] + rows}
         moran_acc = {m: [] for m in ["greedy"] + rows}
         phys_acc = {m: [] for m in ["greedy"] + rows}
         tacc = []
