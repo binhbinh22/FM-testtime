@@ -458,7 +458,18 @@ def main(argv=None):
     print(f"checkpoint : {BACKBONE_REGISTRY[args.backbone]['checkpoint']}")
     print(f"api        : {BACKBONE_REGISTRY[args.backbone]['api']}")
     print(f"vars       : {cfg['vars']}  physics={cfg['physics']}")
-    print(f"pre-filter : K={args.k_physics} / N={args.n_samples} (quyet dinh 3)")
+    # Quyet dinh 6 (2026-12-01): GIU pre-filter. Neu K >= N thi pre-filter thanh
+    # vo nghia (giu het) -> canh bao ro, vi lam vay la vo hieu hoa lua chon cua
+    # chu du an va khong con khop mo ta trong ban thao.
+    if args.k_physics >= args.n_samples:
+        print(f"[CANH BAO] k_physics={args.k_physics} >= n_samples={args.n_samples} "
+              f"=> pre-filter BI VO HIEU (giu toan bo pool). Quyet dinh 6 la GIU "
+              f"pre-filter; chi dat K=N khi co y do ro rang (vi du chay doi chung).")
+    print(f"pre-filter : K={args.k_physics} / N={args.n_samples} "
+          f"(quyet dinh 6: giu pre-filter)")
+    if args.n_coarse >= args.n_samples:
+        print(f"[CANH BAO] n_coarse={args.n_coarse} >= n_samples={args.n_samples}; "
+              f"coarse anchors khong con la ban 'tho' nua.")
 
     t0 = time.time()
     if args.dataset == "era5":

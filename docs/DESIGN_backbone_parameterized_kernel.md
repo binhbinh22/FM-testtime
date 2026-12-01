@@ -393,15 +393,19 @@ Tên file, tên hàm, cách chia batch, kích thước pool mặc định, cách
 4. **(2026-11-30) TimesFM-2.0 chạy trên Kaggle image Python 3.10 với `timesfm` bản v1 (API legacy).** Chủ dự án chọn, nguyên văn: *"Kaggle Python 3.10 + timesfm v1 legacy"*. Hệ quả: TimesFM-2.0 **không** dùng chung môi trường với 3 model còn lại; kernel phải ghi `api: legacy_v1` vào output. **Được thay bởi quyết định 5.**
 5. **(2026-12-01) Thay TimesFM-2.0 bằng TimesFM-2.5.** Chủ dự án chọn, nguyên văn: *"Đổi sang TimesFM-2.5 cho gọn"*. Lý do kỹ thuật: 2.0 chỉ có API legacy và cần Python ≤3.11, nên không chạy chung môi trường được với 3 model kia; 2.5 nằm trong cùng package `timesfm` như 3.0. Checkpoint: `google/timesfm-2.5-200m-pytorch` (verify tồn tại 2026-11-30, Apache-2.0, 200M tham số). Việc này **thay thế** quyết định 4 và đóng Q2. Hệ quả: **cả 4 backbone chạy trong MỘT môi trường**, không cần image Kaggle riêng.
 
+6. **(2026-12-01) GIỮ physics pre-filter (phương án A).** Chủ dự án chọn, nguyên văn: *"Phương án A — Giữ pre-filter. Code khớp bản thảo, không phải sửa .tex."* Hệ quả:
+   - `K_PHYSICS = 10` là mặc định, và **mọi hàng** (kể cả `bon_physics`) đều đi qua pre-filter.
+   - **Không** sửa `elsarticle-template-num.tex`; câu *"the top-$K$ most physically consistent candidates are kept before the composite verifier"* giữ nguyên.
+   - Phát hiện ở mục 12 (pre-filter làm kết quả tệ hơn 20-34% trên mẫu nhỏ) **vẫn được ghi lại** trong tài liệu này như một quan sát trung thực, nhưng **không đổi thiết kế**. Nếu sau này chạy đủ lớn mà hiệu ứng vẫn còn, đây là bằng chứng sẵn có để mở lại quyết định.
+   - Việc này **đóng Q4**. Ba phương án B/C ở mục 12.5 coi như đã cân nhắc và bị loại ở thời điểm này.
+
 **Câu hỏi mở (cần chốt trước Pha 5)**
 
 - **Q3. `sigma_metric` cho từng dataset lấy từ đâu?** SPEC metric normalization đã treo câu này
   (`docs/ABLATION_REPORT_v2.md` mục 7). Không có nó thì **số gộp** không điền được vào bảng; số
   per-variable thì vẫn điền được. Vì vậy câu này chặn Pha 5, không chặn Pha 1-4.
-- **Q4. Physics pre-filter đang LÀM HẠI kết quả (phát hiện 2026-11-30).** Xem mục 12. Chủ dự án chốt
-  2026-12-01: *"Khoan, cứ hoàn thiện code trước"* — tức **hoãn quyết định**, ưu tiên xong code. Code
-  đã có sẵn `--k-physics` để chạy cả hai mức (K=10 có lọc, K=N không lọc) khi cần so.
 - **Q2. ĐÃ ĐÓNG** bằng quyết định 5 (TimesFM-2.5 thay TimesFM-2.0).
+- **Q4. ĐÃ ĐÓNG** bằng quyết định 6 (giữ pre-filter).
 
 ---
 
@@ -497,6 +501,6 @@ luận cho paper. Phải chạy lại với đủ cửa sổ (3 cho ERA5), đủ
    về phương pháp luận, và theo mục 12.4 thì **vẫn cần làm dù chọn 1 hay 2**, vì vấn đề thứ hai
    (composite yếu) chưa được giải thích.
 
-**Đề xuất của người soạn:** chạy hướng 3 ở quy mô đầy đủ (3 cửa sổ × 2048 ô × 3 seed, K=20 và K=10
-để so) trước khi quyết. Code đã sẵn sàng cho cả hai mức K. Cần chủ dự án chốt vì đây là thay đổi
-thiết kế so với bản thảo.
+> **CHỐT 2026-12-01 (quyết định 6): giữ pre-filter — tức phương án 1 ở trên bị loại.**
+> Mục 12 giữ nguyên như bằng chứng đo được, không sửa lại cho khớp quyết định. Nếu chạy đủ lớn mà
+> hiệu ứng "pre-filter làm hại" vẫn còn rõ, đây là căn cứ để mở lại quyết định 6.
