@@ -351,6 +351,11 @@ bảng trong `elsarticle-template-num.tex:399-614`.
 **Pha 5 — đối chiếu và điền bảng.** *Xong khi:* mọi số trong `.tex` truy được về một file output
 trong repo (khắc phục 3.10).
 
+**Cách chạy (code đã xong):** `bash run_experiments.sh` chạy bảng main + 3 ablation cho
+4 backbone × 2 dataset (64 lệnh gọi). Biến môi trường: `DATA_ROOT`, `OUT_DIR`, `BACKBONES`,
+`DATASETS`, `SEEDS`, `N_WINDOWS`, `MAX_UNITS`, `STAGES`, `BUDGETS`, `PYTHON`. Chạy nhanh để thử:
+`MAX_UNITS=128 N_WINDOWS=1 SEEDS=0 STAGES=main bash run_experiments.sh`.
+
 **Phụ thuộc:** quyết định 3 (physics pre-filter hay không) vẫn treo ở dạng Q4, nhưng **không chặn**
 Pha 1-4 vì code đã có `--k-physics` chạy được cả hai mức. Quyết định 5 đã đóng phần TimesFM-2.0.
 
