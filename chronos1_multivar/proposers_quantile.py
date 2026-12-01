@@ -7,7 +7,10 @@ sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 from proposers import (  # noqa: E402
     MoiraiProposer, TimesFMProposer, get_proposer, resolve_model_id,
 )
-from quantile_sampling import algo3_candidates_from_quantiles  # noqa: E402
+from quantile_sampling import (  # noqa: E402
+    copula_candidates_from_quantiles,   # [MAC DINH] Gaussian copula (arXiv:2510.02224)
+    algo3_candidates_from_quantiles,    # [DEPRECATED - giu lai] DEFT Algorithm 3 i.i.d.
+)
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -184,12 +187,18 @@ def _generate_candidates_one_var(proposer, backbone, history_1var, prediction_st
         norm_all = (denorm_all - mean_grid[None, None]) / std_grid[None, None]
         return denorm_all.astype(np.float32), norm_all.astype(np.float32), mean, std
 
-    # Nhanh quantile: Algorithm 3 inverse-CDF
+    # Nhanh quantile: sinh candidate tu luoi quantile
     q_values, q_levels, mean, std = proposer.predict_quantiles(
         history_1var, prediction_steps, quantile_levels,
     )
-    cand_series = algo3_candidates_from_quantiles(q_values, q_levels, n_candidates, rng)  # (N, pred, n_series)
     _T, lat, lon = history_1var.shape
+    # --- OLD (DEPRECATED): Algorithm 3 inverse-CDF i.i.d. tung buoc -> RANG CUA. Giu lai phong khi can ---
+    # cand_series = algo3_candidates_from_quantiles(q_values, q_levels, n_candidates, rng)  # (N, pred, n_series)
+    # --- NEW [MAC DINH]: Gaussian copula correlated-quantile (muot) ---
+    history_series = history_1var.reshape(_T, lat * lon).T  # (n_series, T), khop thu tu series voi q_values
+    cand_series = copula_candidates_from_quantiles(
+        q_values, q_levels, n_candidates, rng, history_series=history_series,
+    )  # (N, pred, n_series)
     denorm = cand_series.reshape(n_candidates, prediction_steps, lat, lon)
     mean_grid = mean.reshape(lat, lon)
     std_grid = std.reshape(lat, lon)
@@ -199,7 +208,9 @@ def _generate_candidates_one_var(proposer, backbone, history_1var, prediction_st
 
 def generate_multivar_candidates_algo3(proposer, backbone, data, prediction_steps,
                                        n_candidates, quantile_levels, rng):
-    """Phien ban da-backbone cua generate_multivar_candidates, pool theo Algorithm 3."""
+    """Phien ban da-backbone cua generate_multivar_candidates.
+    LUU Y: ten ham giu "algo3" cho tuong thich import, nhung pool hien SINH BANG
+    Gaussian copula (xem _generate_candidates_one_var). Algorithm 3 da deprecated."""
     return {
         "t2m": _generate_candidates_one_var(proposer, backbone, data["history_t2m"],
                                             prediction_steps, n_candidates, quantile_levels, rng),
