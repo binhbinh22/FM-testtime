@@ -1,0 +1,17 @@
+*.png
+*.log
+*.err
+**/__pycache__/
+
+# Large data files (keep local, never push to GitHub — exceeds 100MB limit)
+*.npz
+*.nc
+datasets/**/processed/
+
+# MCP config: chua duong dan tuyet doi cua may ca nhan, khong nen o repo public
+.mcp.json
+
+# 2 repo ben thu ba tung bi commit nham thanh gitlink (go 2026-10-211).
+# Giu ban local de dung MCP Overleaf, nhung KHONG thuoc repo nay.
+overleaf-git-mcp/
+scientific-writing-agents/

@@ -1,0 +1,14 @@
+numpy
+xarray
+netCDF4
+torch
+matplotlib
+chronos-forecasting
+transformers
+accelerate
+uni2ts
+gluonts
+timesfm
+gcsfs
+scikit-learn
+scipy

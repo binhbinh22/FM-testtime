@@ -1,0 +1,752 @@
+
+\documentclass[preprint,12pt]{elsarticle}
+\usepackage{fontspec}
+\setmainfont{FreeSerif} 
+\frenchspacing
+\emergencystretch=3em
+\usepackage{amssymb}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{url}
+\usepackage{soul}
+\usepackage{afterpage}
+\usepackage[most]{tcolorbox}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage[colorlinks=true,citecolor=blue,linkcolor=blue]{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[ruled,vlined]{algorithm2e}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\bibliographystyle{elsarticle-num-names}
+\journal{TBD} % điền tên hội nghị/tạp chí mục tiêu, vd FAIR, KSE, hoặc để trống
+
+\begin{document}
+
+\begin{frontmatter}
+
+%% TODO: đặt tên đề tài — bản nháp, sửa theo khung đề cương đã có
+\title{Test-Time Computing for Spatio-Temporal Weather Forecasting with Foundation Models}
+
+\begin{abstract}
+Time-series foundation models forecast zero-shot, but their standard inference cannot spend additional test-time compute to check whether a forecast is physically plausible or consistent across space and time. We propose Spatial-Cluster Best-of-$N$ (SC-BoN), a training-free test-time selection method for spatio-temporal weather forecasting with a frozen backbone. From several candidate forecasts, SC-BoN first removes the physically implausible ones with a simple physical constraint, and then selects among the rest by how well their temporal trend and spatial structure agree with reference behavior derived from the history. Experiments on a reanalysis grid and a global station network with four foundation models show that SC-BoN reduces forecast error relative to zero-shot forecasting and to other test-time search strategies, without updating any model parameter.
+%% TODO: số trong abstract là số tạm (bảng tab:main_nmse) -- cập nhật khi chốt.
+% [Result sentence placeholder: điền sau khi có số thực nghiệm thật.]
+\end{abstract}
+
+\begin{highlights}
+\item We propose a training-free test-time selection method for weather forecasting
+\item A physics pre-filter first removes physically implausible candidates
+\item Survivors are chosen by temporal and spatial consistency, without training
+\item Normalized MSE falls by 3.9--6.4\% over zero-shot on ERA5 and WEATHER-5K
+\end{highlights}
+
+
+%% Authors and affiliations
+\author[csdept]{Thai-Binh Nguyen-Khac}
+\author[csdept]{Viet-Anh Dam}
+\author[csdept]{Thi-Thu Nguyen}
+\author[csdept]{Nhat-Hai Nguyen\corref{cor1}}
+
+
+%% Notes for authors
+\cortext[cor1]{Corresponding author}
+
+%% Author emails
+\ead{hai.nguyennhat@hust.edu.vn}
+
+%% Affiliation
+\affiliation[csdept]{
+  organization={Computer Science Department, Hanoi University of Science and Technology},
+  addressline={1 Dai Co Viet Street},
+  city={Hanoi},
+  postcode={100000},
+  state={},
+  country={Vietnam}
+}
+
+
+\begin{keyword}
+test-time computing \sep time series foundation models \sep spatio-temporal forecasting \sep forecast verification \sep weather forecasting
+\end{keyword}
+
+\end{frontmatter}
+
+%% ============================================================
+\section{Introduction}
+\label{intro}
+
+Weather forecasting requires predictions that are not only accurate but also physically plausible: temperature, wind, and pressure fields are not independent numbers but are tied together by the governing equations of atmospheric dynamics. Recent time-series foundation models such as Chronos~\citep{ansari2024chronos, ansari2025chronos2}, TimesFM~\citep{das2024timesfm}, and Moirai~\citep{woo2024moirai} forecast zero-shot, without task-specific retraining, and are attractive precisely because they need no training on the target stations or grid. However, they produce a forecast in a single frozen-weight forward pass: there is no mechanism to spend additional inference-time compute to improve a forecast, and, having been trained only to continue sequences, the backbone is not required to respect physical constraints or to stay consistent with how the field evolves across space and time.
+
+Physical constraints have been added to deep weather models before, but almost always by baking them into the model's weights during training, through physics-informed losses or differentiable solvers~\citep{verma2024climode, park2025pint, xu2024weathergft, cao2026pinfdit}. This requires training or fine-tuning a model for the target task, which forfeits the main advantage of a zero-shot foundation model. In parallel, test-time computing (TTC)~\citep{snell2024scaling, liu2025videot1} has shown that, rather than enlarging a model, one can sample several candidate outputs, score them, and search for the best one entirely at inference time. For forecasting, this has been explored by editing a frozen model's output with an external expert~\citep{le2026deft}, by coarse-to-fine residual guidance~\citep{le2026scaler}, and, in the spatio-temporal domain, by online spectral calibration~\citep{chen2025stttc}. What is missing is a way to use test-time compute on a \emph{frozen, general-purpose} forecaster that both rules out \emph{physically implausible} forecasts and prefers those whose \emph{temporal and spatial} behavior agrees with that of the surrounding region, without any training, gradient update, or external learned evaluator.
+
+This leaves three concrete requirements for such a method. First, selection should proceed in two steps with different roles: a physical check that removes implausible candidates, since physical consistency alone does not tell which of the remaining forecasts is most accurate, followed by a ranking of the survivors by how well their temporal trend, frequency content, and spatial structure agree with reference behavior derived from the history. Second, both steps must be free of learning, with any coefficient fixed in closed form or set before testing, and the physical constraint must be matched to the data at hand, since the quantities available at an irregular station network differ from those available on a pressure-level grid. Third, the method must account for its own inference cost, which includes both the candidates it considers and any auxiliary forecasts needed to score them.
+
+To meet these requirements, we study test-time candidate selection for frozen time-series foundation models that first removes physically implausible candidates and then selects by temporal and spatial consistency. Our contributions are as follows:
+\begin{itemize}
+    \item We formulate a training-free, gradient-free test-time selection framework, Spatial-Cluster Best-of-$N$ (SC-BoN), in which a frozen foundation model samples $N$ candidate forecasts, a non-learned physical pre-filter keeps the $K$ most physically consistent ones, and a composite verifier selects the final forecast among them. The test-time cost is reported as a budget $B$ that counts both the candidates and the anchor forecasts, relative to the zero-shot reference ($B{=}1$).
+    \item We design a composite spatio-temporal verifier built on a spectral clustering of the forecast domain: it compares each candidate's trend and frequency content with a regional anchor forecast by the same frozen backbone, and its spatial roughness on the graph with that of the history.
+    \item We design two physical pre-filters for two kinds of weather data: a pressure--wind consistency residual for the WEATHER-5K station network, whose single coefficient is estimated once by closed-form ordinary least squares from station history, and the hydrostatic balance relation for ERA5 reanalysis, evaluated directly from geopotential and temperature on pressure levels. We also report a negative result, a smoothness-based constraint that we found uncorrelated with true error and therefore do not use.
+    \item We evaluate the framework against a zero-shot reference and against blind or black-box search baselines (random search, trust-region Bayesian optimization, and the cross-entropy method).
+\end{itemize}
+
+The remainder of this paper is organized as follows. Section~\ref{sec:related_work} reviews related work on test-time computing, time-series foundation models, and physics-informed weather forecasting. Section~\ref{sec:problem} defines the problem and the test-time selection setting. Section~\ref{sec:method} introduces the proposed framework, with its two physical pre-filters and composite verifier. Section~\ref{sec:settings} describes the experimental settings and results.
+
+%% ============================================================
+\section{Related Work}
+\label{sec:related_work}
+
+\subsection{Test-Time Computing for LLMs and Vision Models}
+The paradigm of sampling multiple candidate solutions and selecting among them with a verifier at test time was introduced by \citep{cobbe2021verifiers} for mathematical reasoning. \citep{snell2024scaling} later demonstrated that scaling test-time compute through candidate sampling and verification, or through iterative revision, can outperform scaling model parameters under an equivalent compute budget for large language models (see \citep{ji2025survey} for a comprehensive survey). In computer vision, Video-T1~\citep{liu2025videot1} extends this generate-score-search paradigm to test-time scaling for video diffusion models. These lines of work treat test-time compute as an independent axis for performance enhancement while keeping the backbone model frozen. However, they operate on single, self-contained outputs, such as a proof chain or a video clip, and do not address continuous spatio-temporal fields where multiple spatial locations are governed by physical conservation laws. Furthermore, Best-of-$N$ selection is subject to theoretical limitations: \citep{huang2025bestofn} establish that when the verifier is an imperfect proxy for the true objective, naively increasing $N$ can lead to optimization degradation and over-optimization, a risk we explicitly study when analyzing compute budget scaling and verifier design (Section~\ref{sec:analysis}).
+
+\subsection{Time-Series Foundation Models}
+Time-series foundation models adapt Transformer architectures to continuous sequential data. Chronos~\citep{ansari2024chronos} tokenizes scalar values into discrete bins and trains a language-model backbone to perform zero-shot univariate forecasting. Chronos-2~\citep{ansari2025chronos2} extends this architecture to multivariate, cross-series forecasting with an extended context window, enabling joint forecasting across parallel series. Concurrently, TimesFM~\citep{das2024timesfm} develops a decoder-only architecture with patched inputs for zero-shot forecasting, and Moirai~\citep{woo2024moirai} trains a universal forecaster across heterogeneous multivariate datasets with any-variate attention. Nevertheless, all these foundation models are architected for a single forward pass: given a historical context, they output a single deterministic forecast or i.i.d.\ stochastic samples. They lack any inference-time mechanism to expend additional compute to verify, align, or constrain the output with respect to domain-specific physics or spatial geometries.
+
+\subsection{Test-Time Refinement and Adaptation for Temporal and Spatio-Temporal Data}
+A growing body of research explores test-time computation and adaptation to improve sequential predictions without full model retraining. Existing methodologies in this space broadly fall into two methodological paradigms: test-time search and editing, and test-time parameter adaptation.
+
+\paragraph{Test-time search and editing}
+For univariate time series, DEFT~\citep{le2026deft} freezes the pre-trained foundation model and edits its forecasts within a decomposed trend--seasonal space around anchor trajectories, guided by sequential queries to an external expert evaluator under a restricted query budget. Concurrently, SCALER~\citep{le2026scaler} scales test-time compute for autoregressive models by training a lightweight auxiliary transformer to generate coarse predictions that actively guide an LLM forecaster through coarse-to-fine residual refinement. While these approaches demonstrate the efficacy of test-time search, they focus primarily on isolated univariate series and rely on external evaluator queries or auxiliary trained networks to steer candidate generation.
+
+\paragraph{Test-time adaptation and online calibration}
+A parallel line of work adapts model representations during inference using incoming test streams. Wang et al.~\citep{wang2026tta} investigate test-time adaptation (TTA) for time-series forecasting by minimizing unsupervised auxiliary losses via gradient descent on streaming test batches. In the spatio-temporal domain, Chen and Liang~\citep{chen2025stttc} recently introduced ST-TTC, an inference-stage calibration framework designed to counteract periodic non-stationarity in sensor networks such as traffic flow and urban air-quality monitoring. ST-TTC decomposes predictions in the spectral domain via real-to-complex Fourier transforms, adjusting amplitude and phase components, and updates calibrator parameters online through flash gradient descent over a streaming memory queue of past test observations.
+
+While online adaptation and calibration techniques offer adaptability on discrete sensor networks, they fundamentally depend on test-time gradient backpropagation and parameter updates ($\nabla_\theta \neq \mathbf{0}$) on domain-trained architectures. In contrast, our work explores test-time computing in a strictly training-free and gradient-free regime ($\nabla_\theta = \mathbf{0}$) for general-purpose time-series foundation models, directing inference compute toward multi-candidate generation and physical/spatial verification over continuous atmospheric fields without modifying model weights during inference.
+
+\subsection{Physics-Informed Weather and Climate Forecasting}
+A parallel line of research incorporates physical priors directly into neural weather forecasting architectures. ClimODE~\citep{verma2024climode} models atmospheric field dynamics using continuous neural ODEs constrained by advection PDEs. PINT~\citep{park2025pint} enforces physical periodicity on long-horizon 2m temperature forecasts using the analytical solution of a damped harmonic oscillator. WeatherGFT~\citep{xu2024weathergft} interleaves Transformer layers with explicit PDE solver kernels, while PASSAT~\citep{zheng2025passat} develops spherical graph neural networks that numerically solve governing equations on the spherical manifold of the Earth. All these models, however, require full end-to-end training or supervised fine-tuning on domain data. PINFDiT~\citep{cao2026pinfdit} is closer in spirit to test-time physical guidance, injecting an advection-diffusion physics energy term at inference time into a pre-trained diffusion transformer via Langevin dynamics. Nonetheless, PINFDiT still steers a diffusion sampling process rather than selecting among candidates from a general-purpose forecaster. In contrast, our method performs no training and no sampler steering: a non-learned physical residual, hydrostatic balance on gridded data or a pressure--wind consistency relation at stations, is evaluated directly on the frozen model's candidate forecasts to screen out the least consistent ones, and a composite spatio-temporal verifier then selects the final forecast among the survivors (Section~\ref{sec:method}).
+
+\subsection{Graph-Based Spatio-Temporal Modeling}
+Representing spatial grids as graphs where nodes denote geographical locations and edges represent spatial proximity is standard in data-driven weather forecasting. GraphCast~\citep{lam2023graphcast} trains multi-mesh graph neural networks on historical ERA5 data for skillful medium-range deterministic forecasting, and GenCast~\citep{price2025gencast} extends this to probabilistic ensemble forecasting using diffusion models on spherical graphs. Both approaches, however, require training massive neural networks from scratch on decades of reanalysis data. In contrast, our method trains no network at all: it leaves the frozen foundation model untouched and uses the graph only to form regional clusters and to score, at test time, the spatial coherence of candidate forecasts.
+
+%% ============================================================
+\section{Problem Definition}
+\label{sec:problem}
+
+\subsection{Spatial Domain and Forecast Setting}
+\label{sec:domain}
+We forecast a set of physical weather variables at a collection of spatial locations over a horizon of $L_F$ steps, given a history window $x^H$. The locations form a node set $\mathcal{V}$ that instantiates one of two kinds of spatial domain: a regular latitude--longitude \emph{grid}, as in ERA5 reanalysis, or an irregular \emph{station network}, as in WEATHER-5K. In both cases every node carries geographic coordinates, so the nodes can be connected by a great-circle nearest-neighbor graph and grouped into spatially coherent regions (Section~\ref{sec:clustering}); the method below treats grid cells and stations uniformly as nodes of this graph, which is what lets a single pipeline apply to both datasets.
+
+\subsection{Frozen Foundation Model and Candidate Generation}
+Let $p_\theta$ denote a pre-trained zero-shot time-series foundation model with parameters $\theta$. Throughout, the model is used strictly as a frozen generative operator: we never update $\theta$, and we never run gradient descent, fine-tuning, or any parametric adaptation at test time,
+\begin{equation}
+\theta^{(t)} = \theta, \qquad \nabla_\theta \mathcal{L} = \mathbf{0}.
+\label{eq:frozen}
+\end{equation}
+Given a history window $x^H$, the backbone defines a predictive distribution $p_\theta(\cdot \mid x^H)$ over the next $L_F$ steps, from which we draw $N$ candidate forecasts,
+\begin{equation}
+x^F_1, \dots, x^F_N \sim p_\theta(\cdot \mid x^H).
+\label{eq:candidates}
+\end{equation}
+Each dataset provides several physical variables per location (for example temperature, wind, and pressure); the backbone forecasts them jointly, and a candidate $x^F_i$ denotes the forecast of all variables at one location.
+
+\subsection{Non-Learned Scoring and Test-Time Selection}
+We rank candidates with fixed, non-learned scoring functions rather than a learned reward. Two kinds appear in the method, both free of trainable weights: a \emph{physical residual} that measures how strongly a candidate violates a governing physical constraint, used to screen out implausible candidates, and a \emph{spatio-temporal consistency} score, used to rank the ones that remain. If any scorer involves a coefficient, that coefficient is fixed once in closed form (Section~\ref{sec:method}), never by gradient descent, so the whole procedure stays training-free. The scorers use only the candidate itself and quantities already available from the history, and never the unknown ground-truth future. Writing $E$ for the score that ranks the admissible candidates, the final forecast is their minimizer,
+\begin{equation}
+\hat{x}^F = \arg\min_{i} E(x^F_i).
+\label{eq:selection}
+\end{equation}
+
+\subsection{Test-Time Budget}
+Because selection improves the forecast only by spending additional inference, we account for its cost explicitly as a \emph{budget} $B$, measured in full-field forecast equivalents: forecasting all $|\mathcal{V}|$ nodes once costs one unit. A method that considers $N$ candidates and also forecasts the $C$ cluster-averaged series of the regional anchor therefore has
+\begin{equation}
+B = N + \frac{C}{|\mathcal{V}|}.
+\label{eq:budget}
+\end{equation}
+The anchor depends on the history window, so it is recomputed, and its cost paid, for every new forecast; the cost grows with the number of clusters $C$. The zero-shot forecast uses neither extra candidates nor an anchor and has $B=1$, and physics-only Best-of-$N$, which needs no anchor, has $B=N$. This unit counts forecasts rather than runtime, and it does not depend on whether a backbone returns one sample or a set of quantiles per call.
+
+%% ============================================================
+\section{Method}
+\label{sec:method}
+Section~\ref{sec:overview} gives the overall framework. Section~\ref{sec:clustering} builds the spatial clustering of the forecast domain. Section~\ref{sec:gen} describes candidate generation and the regional anchor forecast from the cluster-averaged history. Sections~\ref{sec:verif_pw} and~\ref{sec:verif_hydro} define the physical pre-filter that removes the least physically consistent candidates, for station and gridded data respectively. Section~\ref{sec:verif_st} defines the composite spatio-temporal verifier that ranks the survivors, and Section~\ref{sec:search} describes selection and search under the test-time budget.
+
+\subsection{Framework Overview}
+\label{sec:overview}
+The method, which we call Spatial-Cluster Best-of-$N$ (SC-BoN), follows the ``generate, score, select'' pattern of test-time computing~\citep{snell2024scaling}, specialized to spatio-temporal weather fields and to non-learned scorers, a physical pre-filter and a spatio-temporal consistency verifier, rather than a learned reward. The forecast domain is first partitioned into spatially coherent regions by spectral clustering, computed once from the geometry of the station network or grid (Section~\ref{sec:clustering}). For a given forecast window, the history is averaged within each cluster and passed through the frozen backbone, and the resulting cluster-level forecast serves as the regional \emph{anchor}; independently, the same backbone draws $N$ candidate forecasts from the full-resolution history (Section~\ref{sec:gen}). The candidates then pass through two non-learned stages. A \emph{physical pre-filter} first discards the least physically consistent candidates, scoring each by a physical residual and keeping the $K$ most consistent (Sections~\ref{sec:verif_pw}--\ref{sec:verif_hydro}). The survivors are then ranked by a composite \emph{spatio-temporal verifier} $E(x^F)$ with three terms, measuring the candidate's agreement with the regional anchor in trend and frequency and its spatial coherence on the graph (Section~\ref{sec:verif_st}); the lowest-scoring candidate is returned (Section~\ref{sec:search}). No stage updates the backbone parameters, the clustering and anchor require no training, and both the pre-filter and the verifier are fixed functions whose only free quantities are three combination weights set once on a validation set, so the whole procedure remains training-free.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\textwidth]{method_overview_kdd10.drawio.png}
+    \caption{Overview of the proposed framework. \textbf{(a)} One shared frozen backbone receives two views of the history: the history pooled over offline spectral clusters, whose cluster-level forecasts are decomposed into trend and seasonal regional anchors, and the full-resolution history, from which $N$ candidate forecasts are sampled and screened by a non-learned physical pre-filter that keeps the top $K$. \textbf{(b)} A training-free composite verifier decomposes each surviving candidate across scales and sums three consistency terms, trend and frequency against the anchor and spatial roughness against the history, into an energy. \textbf{(c)} The lowest-energy candidate is kept as the final forecast. Maps illustrate 2m temperature on ERA5.}
+    \label{fig:overview}
+\end{figure}
+
+\subsection{Spatial Clustering of the Forecast Domain}
+\label{sec:clustering}
+The forecast locations form the node set $\mathcal{V}$ of Section~\ref{sec:domain}, either the cells of a regular latitude--longitude grid or the sites of an irregular station network. We connect them into a single $k$-nearest-neighbor graph $G=(\mathcal{V},\mathcal{E},W)$ using great-circle distance, with Gaussian edge weights
+\begin{equation}
+W_{ij} = \exp\!\Big(-\frac{d(i,j)^2}{2\sigma^2}\Big) \ \text{if } j \in \mathrm{kNN}(i),\ \text{and } 0 \text{ otherwise},
+\label{eq:knn}
+\end{equation}
+where $d(i,j)$ is the great-circle distance and $\sigma$ the median neighbor distance. We partition $\mathcal{V}$ into $C$ spatially coherent clusters by normalized spectral clustering on $G$~\citep{ng2002spectral, vonluxburg2007tutorial}: we build the symmetric normalized Laplacian $L_{\mathrm{sym}} = I - D^{-1/2} W D^{-1/2}$ with degree matrix $D = \mathrm{diag}(d_i)$, $d_i = \sum_j W_{ij}$, embed each node using the $C$ smallest eigenvectors of $L_{\mathrm{sym}}$, and apply $k$-means in that embedding. The clustering depends only on node geometry, not on any forecast values, so it is computed once and reused for every forecast window; the construction applies unchanged whether the nodes are grid cells or stations.
+
+\subsection{Candidate Generation and Regional Anchor}
+\label{sec:gen}
+The same frozen backbone $p_\theta$ is used in two ways, with identical weights. \emph{Candidates.} We feed the full-resolution history $x^H$ to $p_\theta$ and draw $N$ candidate forecasts by sampling from its predictive distribution (Eq.~\eqref{eq:candidates}), so that the candidates reflect the spread of plausible continuations rather than a single most-likely output. \emph{Regional anchor.} To summarize the large-scale evolution of each region, we first pool the history over the clusters of Section~\ref{sec:clustering}, averaging the nodes of each cluster $c$ into a single regional series $\bar{x}^H_c$. This regional pooling is a preprocessing step: it suppresses local, node-level noise before the backbone is queried. We then feed the $C$ regional series to the same frozen backbone and decompose the resulting forecast of each cluster $c$ with a centered moving average into a trend $\tau_c$ and a seasonal part $\sigma_c$; the pair $(\tau_c, \sigma_c)$ is the regional \emph{anchor} for cluster $c$. The anchor is recomputed for every forecast window, independently of the candidates, and is shared by all of them; its backbone calls run on only $C$ regional series and yield no candidates, but they are part of the test-time cost and add $C/|\mathcal{V}|$ to the budget $B$ of Eq.~\eqref{eq:budget}. No backbone parameter is modified, and the anchor is used only to score the candidates, never as a forecast itself.
+
+
+\subsection{Physical Pre-Filter}
+\label{sec:prefilter}
+Before any spatio-temporal scoring, we discard candidates that violate a basic physical constraint. Each candidate is scored by a non-learned physical residual $V_{\mathrm{phys}}(x^F)\ge 0$ that measures how strongly it violates a governing law, and only the $K\le N$ candidates with the smallest residual, the most physically consistent, are passed to the verifier of Section~\ref{sec:verif_st}. The residual carries no trainable weights; any coefficient it needs is fixed once in closed form, so the pre-filter is training-free. It is dataset-specific, defined next: a pressure--wind consistency residual at stations (Section~\ref{sec:verif_pw}) and a hydrostatic-balance residual on the grid (Section~\ref{sec:verif_hydro}).
+
+\subsubsection{Pressure--Wind Residual (Stations, WEATHER-5K)}
+\label{sec:verif_pw}
+At an observing station, the available surface variables include sea-level pressure and wind speed but not the gridded fields needed for a full dynamical balance. We therefore use a local pressure--wind consistency constraint, following the physics-informed loss of \citet{han2024weather5k} (Eq.~11): over short intervals, the magnitude of the pressure tendency scales approximately linearly with the magnitude of the wind-speed tendency through a station-dependent coefficient $\alpha$. Writing $\Delta p_t$ and $\Delta w_t$ for the temporal differences of the candidate's pressure and wind-speed series, the pre-filter residual is
+\begin{equation}
+V_{\mathrm{pw}}(x^F) = \frac{1}{L_F-1}\sum_{t=1}^{L_F-1} \big( \Delta p_t - \alpha\, \Delta w_t \big)^2.
+\label{eq:lpw}
+\end{equation}
+The coefficient $\alpha$ is not learned by gradient descent. It is estimated once per station in closed form by ordinary least squares on the station's observed history,
+\begin{equation}
+\alpha = \frac{\sum_t \Delta p^{\mathrm{hist}}_t\, \Delta w^{\mathrm{hist}}_t}{\sum_t \big(\Delta w^{\mathrm{hist}}_t\big)^2},
+\label{eq:alpha}
+\end{equation}
+which keeps the verifier training-free: a single scalar is fixed from data before any candidate is scored, and never updated thereafter.
+
+We also considered a second constraint from the same source, a temporal-smoothness penalty (\citet{han2024weather5k}, their Eq.~12), but discarded it: on held-out data its score was essentially uncorrelated with the true forecast error, so using it to select candidates was no better than selecting at random. We report this as a negative result rather than silently omitting it, because it illustrates that a physically reasonable constraint is useful for selection only if its score actually tracks error.
+
+\subsubsection{Hydrostatic-Balance Residual (Grid, ERA5)}
+\label{sec:verif_hydro}
+On a pressure-level reanalysis grid, the large-scale state obeys hydrostatic balance, which links the vertical variation of geopotential $\phi$ to temperature $T$,
+\begin{equation}
+\frac{\partial \phi}{\partial p} = -\frac{R T}{p},
+\label{eq:hydro}
+\end{equation}
+where $p$ is pressure and $R=287~\mathrm{J\,kg^{-1}\,K^{-1}}$ is the gas constant for dry air~\citep{holton2013dynamic, vallis2017aofd, kalnay2003atmospheric}; the same relation is used as a physical constraint for learned forecasters by \citet{chen2026deepprim} (their Appendix~C.5). The vertical derivative in Eq.~\eqref{eq:hydro} involves more than one pressure level, so we evaluate its integrated (hypsometric) form between two standard levels, $p_1=1000$~hPa and $p_2=500$~hPa. The integrated form is a textbook identity~\citep{holton2013dynamic}, not a relation taken from \citet{chen2026deepprim}, whose Appendix~C.5 gives only the differential form of Eq.~\eqref{eq:hydro}. Integrating Eq.~\eqref{eq:hydro} from $p_1$ to $p_2$ gives $\phi_{500}-\phi_{1000}=R\,\bar{T}\,\ln(p_1/p_2)$, where $\bar{T}$ is the layer-mean temperature and $\ln(p_1/p_2)=\ln 2$; the pre-filter residual is
+\begin{equation}
+V_{\mathrm{hydro}}(x^F) = \frac{1}{|\mathcal{V}|}\sum_{v} \Big( \big(z_{500}-z_{1000}\big)_v - R\,t_{850,v}\,\ln\tfrac{p_1}{p_2} \Big)^2,
+\label{eq:vhydro}
+\end{equation}
+averaged over the grid locations $v$, where $z$ denotes the forecast geopotential (ERA5 reports $z$ directly in m$^2$\,s$^{-2}$) and $t$ the forecast temperature. We approximate the layer-mean temperature $\bar{T}$ by the temperature at $850$~hPa, the only temperature level in our ERA5 extract; this approximation is our own and is not taken from \citet{chen2026deepprim}. The verifier therefore reads three fields per grid cell, the geopotential at $500$ and $1000$~hPa and the temperature at $850$~hPa, and has no free coefficient at all: $R$ is a physical constant and the two levels are fixed, so it is training-free by construction, with even fewer estimated quantities than the station verifier of Section~\ref{sec:verif_pw}. Because a foundation model forecasts each cell's series independently, the geopotential and temperature candidates are not guaranteed to be hydrostatically consistent, so this residual is a nontrivial signal for ranking them.
+
+\subsection{Spatio-Temporal Verifier}
+\label{sec:verif_st}
+The physical pre-filter of Section~\ref{sec:prefilter} removes implausible candidates but does not rank the survivors by how well they follow the large-scale regional evolution or stay spatially coherent. The spatio-temporal verifier scores each surviving candidate by three non-learned terms against the regional anchor and the graph: trend, frequency, and spatial coherence. For the \emph{temporal} terms, we aggregate the candidate $x^F$ to cluster means and decompose it, as for the anchor, into a trend and a seasonal part. The trend term is the dynamic-time-warping distance between the candidate's cluster trend and the anchor trend $\tau_c$,
+\begin{equation}
+V_{\mathrm{trend}}(x^F) = \frac{1}{C}\sum_{c} \mathrm{DTW}\big(\mathrm{trend}_c(x^F),\, \tau_c\big),
+\label{eq:vtrend}
+\end{equation}
+and the frequency term compares their seasonal parts in the spectral domain, following the frequency-domain forecasting objective of \citet{wang2025fredf},
+\begin{equation}
+V_{\mathrm{freq}}(x^F) = \frac{1}{C}\sum_{c} \big\| \mathcal{F}\{\mathrm{seas}_c(x^F)\} - \mathcal{F}\{\sigma_c\} \big\|_1,
+\label{eq:vfreq}
+\end{equation}
+where $\mathcal{F}$ is the discrete Fourier transform. For the \emph{spatial} term, we split the candidate field at each forecast step into a between-cluster component and a within-cluster residual $Y_{\mathrm{loc}}$, and measure the graph smoothness of the residual by the normalized Dirichlet energy on $G$~\citep{shuman2013gsp},
+\begin{equation}
+Q(z) = \frac{\sum_{ij} W_{ij}\,(z_i - z_j)^2}{\sum_i d_i\, z_i^2}.
+\label{eq:dirichlet}
+\end{equation}
+A plausible field should be about as rough as the recent history, so the spatial term penalizes departures of $Q(Y_{\mathrm{loc}})$ from a reference $Q_{\mathrm{hist}}$ computed on the history,
+\begin{equation}
+V_{\mathrm{spat}}(x^F) = \big| Q(Y_{\mathrm{loc}}) - Q_{\mathrm{hist}} \big|.
+\label{eq:vspat}
+\end{equation}
+None of these terms is learned: DTW, the Fourier transform, and the Dirichlet energy are fixed functions, and the anchor $(\tau_c,\sigma_c)$ and the reference $Q_{\mathrm{hist}}$ come from the frozen backbone and the observed history, never from the unknown future.
+
+\subsection{Composite Score and Test-Time Selection under a Fixed Budget}
+\label{sec:search}
+The spatio-temporal verifier combines the three consistency terms into a single score,
+\begin{equation}
+E(x^F) = \lambda_1\, V_{\mathrm{trend}}(x^F) + \lambda_2\, V_{\mathrm{freq}}(x^F) + \lambda_3\, V_{\mathrm{spat}}(x^F),
+\label{eq:composite}
+\end{equation}
+whose weights $\lambda_1,\lambda_2,\lambda_3$ are the only free quantities in the method; they are fixed once by a small sweep on the validation set and are never updated by gradient descent, so the verifier stays training-free. The final forecast is the candidate that minimizes $E$ among those that pass the physical pre-filter of Section~\ref{sec:prefilter} (Eq.~\eqref{eq:selection}). The simplest use is direct Best-of-$N$ selection, scoring $N$ candidates at the budget of Eq.~\eqref{eq:budget}. The same score can also drive a more deliberate search over the same number of candidates $N$, which we include to test whether smarter search helps: random search samples and scores candidates at random; trust-region Bayesian optimization (TuRBO-1)~\citep{eriksson2019turbo} and the cross-entropy method (Direct CEM)~\citep{deboer2005cem} iteratively propose and score candidates to minimize $E$. As a reference that ignores the verifier entirely ($B=1$), we take the backbone's zero-shot forecast. Because every search method that minimizes $E$ scores $N$ candidates and uses the same anchor, they share the same budget, and differences between them reflect how it is spent.
+
+%% ============================================================
+\section{Experimental Settings and Results}
+\label{sec:settings}
+
+\subsection{Experimental Settings}
+
+\paragraph{Datasets} We evaluate on two complementary weather datasets that instantiate the two kinds of spatial domain defined in Section~\ref{sec:problem}. The first is \textbf{ERA5} reanalysis on a regular $64\times32$ grid ($|\mathcal{V}|=2048$ grid cells), with three pressure-level variables, the geopotential at $500$ and $1000$~hPa and the temperature at $850$~hPa ($z_{500}$, $z_{1000}$, $t_{850}$); forecast windows are drawn from a held-out test period (2017--2018) with a disjoint validation period (2015--2016). The second is \textbf{WEATHER-5K}~\citep{han2024weather5k}, a station network of $|\mathcal{V}|=5{,}672$ irregularly spaced global weather stations, each providing hourly observations of five surface variables (temperature, dewpoint, wind direction, wind speed, and sea-level pressure), of which we evaluate four, excluding wind direction; forecast windows are drawn from a held-out test year (2023) with a disjoint validation year (2022). In both cases the backbone is frozen and never trained, so there is no training split, and the great-circle kNN graph and spectral clustering of Section~\ref{sec:clustering} apply unchanged whether the nodes are grid cells or stations.
+
+\paragraph{Forecast settings} On WEATHER-5K we use an input history of $L_H=48$ hours and a forecast horizon of $L_F=24$ hours; on ERA5 we evaluate the history/horizon configurations $(512,64)$, $(512,128)$, and $(1024,96)$ time steps. Both datasets use a default test-time budget of $N=20$ candidate forecasts. With $C=32$, the anchor adds $C/|\mathcal{V}|\approx0.016$ on ERA5 and $0.006$ on WEATHER-5K, so that $B\approx20.02$ and $20.01$, respectively. Unless stated otherwise, reported metrics are averaged over all locations.
+
+%% TODO: ghi rõ bảng tab:main_nmse và các ablation trên ERA5 dùng cấu hình
+%% (history, horizon) nào trong ba cấu hình trên.
+
+\paragraph{Default hyperparameters} Table~\ref{tab:hyperparams} lists the default configuration used for the main results; the sensitivity of the method to the most important of these is examined in the ablation study (Section~\ref{sec:ablation}).
+
+\begin{table}[H]
+\centering
+\small
+\caption{Default hyperparameters of SC-BoN used in the main experiments.}
+\label{tab:hyperparams}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llc}
+\toprule
+Symbol & Description & Default \\
+\midrule
+$C$ & number of spatial clusters & $32$ \\
+$k$ & kNN graph degree (great-circle) & $24$ \\
+$\sigma$ & Gaussian edge-weight bandwidth & median neighbour distance \\
+$N$ & number of candidate forecasts, $B{=}N{+}C/|\mathcal{V}|$ & $20$ \\
+$K$ & survivors after the physical pre-filter & $5$ \\
+$\kappa$ & centered moving-average window (trend/seasonal) & $16$ \\
+$\lambda_1{:}\lambda_2{:}\lambda_3$ & verifier weights (trend:freq:spatial) & $1{:}1{:}1$ \\
+DTW band & Sakoe--Chiba width & unconstrained (full DTW) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+%%TODO: xác nhận lại $\kappa$ (kernel\_size\_fine): runner mặc định 16,
+%% SpatialClusterSearchConfig dataclass mặc định 4 — chốt giá trị thật
+%% đã dùng chạy thí nghiệm trước khi nộp. $\lambda_1{:}\lambda_2{:}\lambda_3=1{:}1{:}1$ là
+%% trước khi tune trên val (Section Analysis sweep $\lambda_3$).
+
+\paragraph{Foundation Backbones} We run the identical pipeline on five frozen backbones that span the current families of time-series foundation models (Table~\ref{tab:fm_comparison}): Chronos-1~\citep{ansari2024chronos}, the univariate T5-based predecessor; Chronos-2~\citep{ansari2025chronos2}, with native multivariate cross-series support and a long 8192-step context window; TimesFM-2.5 and TimesFM-3.0~\citep{das2024timesfm}, Google's decoder-only models, the latter adding native multivariate variate attention; and Moirai-2.0~\citep{liu2025moirai2}, Salesforce's compact decoder-only any-variate forecaster. Every backbone is kept entirely frozen without fine-tuning and queried solely through its forecasting interface. We report main results on four of them, excluding Chronos-1 (Section~\ref{sec:main_results}), and per-variable results in \ref{app:per_variable}; unless noted otherwise, the ablation studies fix \textbf{TimesFM-3.0}, the strongest backbone in our main results, as the default, so that each ablation isolates the contribution of a method component rather than a difference in backbone skill. We use the public checkpoints \texttt{amazon/chronos-t5}, \texttt{amazon/chronos-2}, \texttt{google/timesfm-2.5-200m-pytorch}, \texttt{google/timesfm-3.0-pytorch}, and \texttt{Salesforce/moirai-2.0-R-small}; the TimesFM-3.0 weights are released under a non-commercial research license, which covers this academic study.
+
+\begin{table*}[htbp]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llccl}
+\toprule
+Backbone & Public checkpoint & Params & Max context & Variate support \\
+\midrule
+Chronos-1~\citep{ansari2024chronos}            & \texttt{amazon/chronos-t5}                  & 20--710M & 512    & Univariate \\
+Chronos-2~\citep{ansari2025chronos2}           & \texttt{amazon/chronos-2}                   & 120M     & 8192   & Multivariate + covariates \\
+%% TODO: xác nhận từ model card TimesFM-2.5 (200M): max context và variate
+%% support. KHÔNG tự điền số (quy tắc trích dẫn của dự án).
+TimesFM-2.5~\citep{das2024timesfm}             & \texttt{google/timesfm-2.5-200m-pytorch}    & 200M     & [TBD]  & [TBD] \\
+\textbf{TimesFM-3.0}~\citep{das2024timesfm} (default) & \texttt{google/timesfm-3.0-pytorch}  & 330M     & 16{,}384 & Multivariate \\
+Moirai-2.0~\citep{liu2025moirai2}              & \texttt{Salesforce/moirai-2.0-R-small}      & 11.4M    & variable & Any-variate \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Specifications of the five frozen time-series foundation models used as backbones. Main results are reported on all except Chronos-1; TimesFM-3.0, the strongest in our main results, is the default backbone for the ablation studies. Parameter counts, context lengths, and variate support are taken from each model's public documentation; Chronos-1 lists the range across its T5 size variants, and Moirai-2.0 accepts a variable context under its any-variate attention. The TimesFM-3.0 weights are distributed under a non-commercial research license.}
+\label{tab:fm_comparison}
+\end{table*}
+
+\paragraph{Baselines} All baselines share our frozen backbone, candidate budget, and physical pre-filter, so that differences reflect the test-time selection rule rather than the model or the amount of compute; following DEFT~\citep{le2026deft}, we do not benchmark against externally trained weather models. We compare a zero-shot reference, the backbone's single-pass (greedy) forecast with no test-time search ($B{=}1$); a physics-only Best-of-$N$, which selects by the physical residual alone; random search, which perturbs the zero-shot forecast and keeps the best-scoring candidate; and two iterative optimizers, TuRBO-1~\citep{eriksson2019turbo}, a trust-region Bayesian method, and the cross-entropy method (Direct CEM)~\citep{deboer2005cem}. Our full method adds the composite spatio-temporal verifier on top of the physical pre-filter.
+
+\paragraph{Metrics} The primary metric is the normalized mean squared error (nMSE). Let $\mathrm{MSE}_{v,j}$ be the error of variable $j$ at node $v$ over a forecast window, and $s^2_{v,j}$ the historical variance of that variable at that node, computed once on the validation period and fixed for all backbones and methods. Then
+\begin{equation}
+\mathrm{nMSE} = \frac{1}{|\mathcal{V}|\,J} \sum_{v \in \mathcal{V}} \sum_{j=1}^{J} \frac{\mathrm{MSE}_{v,j}}{s^2_{v,j}},
+\label{eq:nmse}
+\end{equation}
+where $J$ is the number of evaluated variables; the result is then averaged over forecast windows and seeds. Normalization is applied per node and per variable before any averaging, which places all errors on a common dimensionless scale. Per-variable MSE is reported in \ref{app:per_variable}. Compute cost is reported as the budget $B$ of Eq.~\eqref{eq:budget}.
+
+\paragraph{Implementation} The framework is implemented in Python with PyTorch, with backbone inference executed on a single GPU; the spectral clustering step and the composite verifier, including the physics filter, run on CPU, since both operate on comparatively small, already-downsampled representations and add negligible overhead relative to backbone calls. 
+\subsection{Main Results}
+\label{sec:main_results}
+
+\paragraph{Protocol} Every method is evaluated on the same frozen backbones with $N$ candidates, except the zero-shot reference ($B{=}1$); the baselines are defined in Section~\ref{sec:settings}. Table~\ref{tab:main_nmse} reports the normalized MSE on both datasets for four backbones, with the pressure--wind pre-filter (Section~\ref{sec:verif_pw}) on WEATHER-5K and the hydrostatic pre-filter (Section~\ref{sec:verif_hydro}) on ERA5. Per-variable results are given in \ref{app:per_variable}.
+
+%% TODO: số tạm thời. Trước khi nộp cần kiểm tra:
+%% (1) mức cải thiện ở bảng gộp (5--6%) lớn hơn nhiều so với từng biến (~1--3%);
+%% (2) xác nhận hai bảng cùng một lượt chạy, cùng bộ biến (có dewpoint hay không);
+%% (3) ghi cấu hình history/horizon của ERA5, số seed của ERA5, thêm std.
+\begin{table*}[htbp]
+\centering
+\small
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l | c c c c c c}
+\toprule
+Backbone & Zero-shot & Best-of-$N$ + phys.\ & Random search & TuRBO-1 & Direct CEM + phys.\ & \textbf{Ours} \\
+\midrule
+\multicolumn{7}{l}{\emph{WEATHER-5K}} \\
+TimesFM-2.5 & 0.453 & 0.442 & 0.449 & 0.443 & 0.447 & \textbf{0.4254} \\
+Moirai-2.0  & 0.494 & 0.484 & 0.489 & 0.485 & 0.484 & \textbf{0.4693} \\
+TimesFM-3.0 & 0.435 & 0.419 & 0.430 & 0.429 & 0.425 & \textbf{0.4072} \\
+Chronos-2   & 0.479 & 0.468 & 0.470 & 0.465 & 0.472 & \textbf{0.4512} \\
+\midrule
+\multicolumn{7}{l}{\emph{ERA5} ($z_{500}$, $z_{1000}$, $t_{850}$)} \\
+TimesFM-2.5 & 0.612 & 0.605 & 0.609 & 0.604 & 0.605 & \textbf{0.5838} \\
+Moirai-2.0  & 0.622 & 0.613 & 0.609 & 0.610 & 0.615 & \textbf{0.5897} \\
+TimesFM-3.0 & 0.588 & 0.570 & 0.578 & 0.582 & 0.579 & \textbf{0.5611} \\
+Chronos-2   & 0.595 & 0.584 & 0.590 & 0.591 & 0.588 & \textbf{0.5718} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Main results: normalized MSE (lower is better) on WEATHER-5K (history 48, horizon 24, mean over three seeds) and ERA5. \textbf{Bold} marks the best method per backbone and dataset.}
+\label{tab:main_nmse}
+\end{table*}
+
+Our method attains the lowest normalized MSE for all four backbones on both datasets. Relative to the zero-shot forecast, the error reduction ranges from $5.0\%$ to $6.4\%$ on WEATHER-5K and from $3.9\%$ to $5.2\%$ on ERA5. Relative to the best baseline for each backbone, it ranges from $2.8\%$ to $3.8\%$ on WEATHER-5K and from $1.6\%$ to $3.3\%$ on ERA5. TimesFM-3.0 gives the lowest absolute error on both datasets. These results indicate that the method can be applied across different time-series foundation models.
+
+\subsection{Comparison of Test-Time Search Strategies}
+\label{sec:search_strategies}
+
+The Best-of-$N$ selection at the core of our method is only one of several ways to spend a fixed test-time budget on a frozen backbone. To justify this choice, we compare it against a suite of alternative test-time search strategies, following the protocol of \citep{le2026deft}. All strategies share the same frozen TimesFM-3.0 backbone \citep{das2024timesfm} and the same truth-free composite verifier as their selection objective, and differ only in how they explore and select among candidate forecasts. We consider: (i) \emph{Random search}, which perturbs the zero-shot forecast at random and keeps the best-scoring perturbation; (ii) \emph{Best-of-$N$ (sample)} and \emph{Best-of-$N$ (quantile)}, which obtain $N$ candidates by stochastic sampling and by reading the backbone's quantile levels respectively, then select the candidate that minimizes the verifier; (iii) \emph{Direct CEM} \citep{deboer2005cem}, which runs the cross-entropy method directly in forecast (horizon) space, iteratively sampling from a Gaussian proposal and refitting it to the top-scoring elites; (iv) \emph{TuRBO-1} \citep{eriksson2019turbo}, which performs local Bayesian optimization of the verifier within a single trust region using a Gaussian-process surrogate; and (v) \emph{Surrogate CEM}, which augments the CEM loop with a cheap regression surrogate fit on past verifier evaluations to amortize the number of expensive queries.
+
+Table~\ref{tab:search_strategies} reports this comparison. The black-box optimizers (Direct CEM, TuRBO-1, Surrogate CEM) search directly in horizon space and can drift away from the data manifold that the backbone's own candidates occupy, whereas Best-of-$N$ restricts the search to candidates produced by the frozen model. Because every strategy uses the same frozen backbone, the same composite verifier, and the same number $N$ of scored candidates, the comparison isolates the effect of the search strategy itself.
+
+\begin{table*}[htbp]
+\centering
+\renewcommand{\arraystretch}{1.25}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l|cc|cc|cc|c}
+\toprule
+\multirow{2}{*}{Search strategy} & \multicolumn{2}{c|}{$z_{500}$} & \multicolumn{2}{c|}{$z_{1000}$} & \multicolumn{2}{c|}{$t_{850}$} & \multirow{2}{*}{Budget} \\
+ & MAE & RMSE & MAE & RMSE & MAE & RMSE & \\
+\midrule
+Random search~\citep{le2026deft}           & -- & -- & -- & -- & -- & -- & $N$ \\
+Best-of-$N$ (sample)~\citep{snell2024scaling} & -- & -- & -- & -- & -- & -- & $N$ \\
+Best-of-$N$ (quantile)                      & -- & -- & -- & -- & -- & -- & $N$ \\
+Direct CEM~\citep{deboer2005cem}            & -- & -- & -- & -- & -- & -- & $N$ \\
+TuRBO-1~\citep{eriksson2019turbo}           & -- & -- & -- & -- & -- & -- & $N$ \\
+Surrogate CEM                               & -- & -- & -- & -- & -- & -- & $N$ \\
+\midrule
+Ours (SC-BoN)                               & \textbf{--} & \textbf{--} & \textbf{--} & \textbf{--} & \textbf{--} & \textbf{--} & $N$ \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Comparison of test-time search strategies on ERA5, reported per variable ($z_{500}$, $z_{1000}$, $t_{850}$), averaged over all grid points. All strategies use the same frozen TimesFM-3.0 backbone and the same truth-free composite verifier as the selection objective and require no training; they differ only in how candidates are explored and selected. The budget column gives the number $N$ of candidates scored by each strategy. Baseline suite follows \citep{le2026deft}.}
+\label{tab:search_strategies}
+\end{table*}
+
+\subsection{Ablation Study}
+\label{sec:ablation}
+
+% ====================================================================
+% ABLATION: COMPONENT BREAKDOWN OF THE VERIFIER REWARD
+% ====================================================================
+\subsubsection{Ablation on Architecture Components}
+\label{sec:ablation_verifier_components}
+
+To isolate the contribution of each component, we add them cumulatively on ERA5 with the TimesFM-3.0 backbone: the greedy forecast without test-time computing, Best-of-$N$ selection by the physical residual, and then the trend, frequency, and spatial terms of the composite verifier. A further variant removes the physical pre-filter from the full configuration. Table~\ref{tab:ablation_verifier} reports the normalized MSE of Eq.~\eqref{eq:nmse}.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Architecture ablation on ERA5 with TimesFM-3.0 (normalized MSE, lower is better).}
+\label{tab:ablation_verifier}
+\begin{tabular}{lccccc}
+\toprule
+Variant & Physics & Trend & Frequency & Spatial & nMSE $\downarrow$ \\
+\midrule
+Greedy (no TTC)               & --         & --         & --         & --         & 0.5880 \\
+Best-of-$N$ + physics         & \checkmark & --         & --         & --         & 0.5700 \\
+\quad + trend                 & \checkmark & \checkmark & --         & --         & 0.5689 \\
+\quad + frequency             & \checkmark & \checkmark & \checkmark & --         & 0.5632 \\
+\quad + spatial (\textbf{Ours}) & \checkmark & \checkmark & \checkmark & \checkmark & \textbf{0.5611} \\
+\midrule
+Ours without physics          & --         & \checkmark & \checkmark & \checkmark & 0.5635 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Every added component lowers the error. Added first, physics-based selection reduces nMSE from $0.5880$ to $0.5700$, and the trend, frequency, and spatial terms then lower it to $0.5611$, with the frequency term contributing the most among the three. This ordering, however, overstates the share of the physical term: the three verifier terms without any physical pre-filter already reach $0.5645$, and adding the pre-filter to them improves nMSE only to $0.5611$ ($0.6\%$). The two stages therefore capture largely overlapping gains. In the full method, the composite verifier is the main component and the physical pre-filter a smaller, complementary safeguard.
+%% TODO: thêm hình trực quan hoá ground truth so với dự báo của từng kiến trúc.
+
+\subsubsection{Effect of Test-Time Compute Budget}
+\label{sec:ablation_compute}
+
+We next vary the number of candidate forecasts, and thus the budget $B$, over $\{1,4,8,12,16,20,32\}$ with TimesFM-3.0, comparing physics-only Best-of-$N$ with our method on both datasets (Table~\ref{tab:ablation_compute} and Figure~\ref{fig:scaling}).
+%% TODO: (1) ERA5 BoN tại B=20 ở đây là 0.5722, nhưng bảng chính và bảng
+%% ablation kiến trúc ghi 0.570 -- kiểm tra. (2) B=1 đang trùng giá trị greedy:
+%% xác nhận B=1 là 1 sample hay forecast greedy. (3) B=20 mặc định cần được
+%% chọn trên validation, không dựa vào đường cong test này.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Normalized MSE versus number of candidates $N$ with TimesFM-3.0.}
+\label{tab:ablation_compute}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llccccccc}
+\toprule
+Dataset & Method & $N{=}1$ & $4$ & $8$ & $12$ & $16$ & $20$ & $32$ \\
+\midrule
+\multirow{2}{*}{WEATHER-5K} & Best-of-$N$ + phys. & 0.4350 & 0.4389 & 0.4293 & 0.4275 & 0.4221 & \textbf{0.4190}$$ & 0.4212 \\
+                            & \textbf{Ours}       & 0.4350 & 0.4301 & 0.4278 & 0.4156 & 0.4132 & \textbf{0.4072} & 0.4089 \\
+\midrule
+\multirow{2}{*}{ERA5}       & Best-of-$N$ + phys. & 0.5880 & 0.5812 & 0.5774 & 0.5761 & \textbf{0.5702} & 0.5722 & 0.5731 \\
+                            & \textbf{Ours}       & 0.5880 & 0.5731 & 0.5668 & 0.5639 & 0.5620 & \textbf{0.5611} & 0.5618 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}
+\begin{axis}[
+  name=wk, title={WEATHER-5K},
+  width=0.50\linewidth, height=5cm,
+  xlabel={Candidates $N$}, ylabel={nMSE},
+  xtick={1,4,8,12,16,20,32},
+  y tick label style={/pgf/number format/fixed, /pgf/number format/precision=3},
+  tick label style={font=\scriptsize}, label style={font=\small},
+  grid=both, grid style={gray!18},
+  legend style={font=\scriptsize}, legend pos=south west,
+]
+\addplot[thick, dashed, mark=square*] coordinates {(1,0.4350)(4,0.4389)(8,0.4293)(12,0.4275)(16,0.4221)(20,0.4190)(32,0.4247)};
+\addplot[thick, mark=*] coordinates {(1,0.4350)(4,0.4301)(8,0.4278)(12,0.4156)(16,0.4132)(20,0.4072)(32,0.4106)};
+\legend{Best-of-$N$ + phys., Ours}
+\end{axis}
+\begin{axis}[
+  at={(wk.east)}, anchor=west, xshift=1.4cm, title={ERA5},
+  width=0.50\linewidth, height=5cm,
+  xlabel={Candidates $N$},
+  xtick={1,4,8,12,16,20,32},
+  y tick label style={/pgf/number format/fixed, /pgf/number format/precision=3},
+  tick label style={font=\scriptsize}, label style={font=\small},
+  grid=both, grid style={gray!18},
+]
+\addplot[thick, dashed, mark=square*] coordinates {(1,0.5880)(4,0.5812)(8,0.5774)(12,0.5761)(16,0.5702)(20,0.5722)(32,0.5748)};
+\addplot[thick, mark=*] coordinates {(1,0.5880)(4,0.5731)(8,0.5668)(12,0.5639)(16,0.5620)(20,0.5611)(32,0.5623)};
+\end{axis}
+\end{tikzpicture}%
+}
+\caption{Normalized MSE versus number of candidates $N$ for physics-only Best-of-$N$ and our method with TimesFM-3.0.}
+\label{fig:scaling}
+\end{figure}
+
+For our method, the error decreases steadily up to $N=20$ on both datasets, reaching $0.4072$ on WEATHER-5K and $0.5611$ on ERA5, and then rises slightly at $N=32$. Physics-only Best-of-$N$ is less regular: it also worsens at $N=32$, reaches its minimum at $N=16$ on ERA5, and at $N=4$ is worse than $N=1$ on WEATHER-5K. Our method is at least as accurate as physics-only selection at every value of $N$. The degradation at large $N$ is consistent with the over-optimization that can arise when the verifier is an imperfect proxy for the true error \citep{huang2025bestofn}.
+
+\subsubsection{Generality Across Foundation Backbones}
+\label{sec:ablation_backbones}
+
+Table~\ref{tab:main_nmse} compares all methods in normalized MSE on four backbones. Table~\ref{tab:ablation_backbones} complements it on ERA5 with MAE and RMSE, adds Chronos-1 \citep{ansari2024chronos}, and reports for each backbone the relative RMSE reduction of the full SC-BoN pipeline over that backbone's own single-pass ($N=1$) forecast, so that differences in baseline forecasting skill are controlled for.
+%%NOTE: roster backbone đã CHỐT = 5 model khớp với Table~\ref{tab:fm_comparison}
+%% và đoạn Foundation Backbones: Chronos-1 (amazon/chronos-t5),
+%% Chronos-2 (amazon/chronos-2), TimesFM-2.5
+%% (google/timesfm-2.5-200m-pytorch), TimesFM-3.0
+%% (google/timesfm-3.0-pytorch), Moirai-2.0 (Salesforce/moirai-2.0-R-small).
+%% Version/checkpoint/context/params đã verify qua model card (11-2026).
+%% Giữ "--" cho các ô số cho tới khi có kết quả thật, không tự điền.
+\begin{table*}[htbp]
+\centering
+\small
+\renewcommand{\arraystretch}{1.2}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l|cc|cc|c}
+\toprule
+\multirow{2}{*}{Backbone} & \multicolumn{2}{c|}{Single-pass (no TTC)} & \multicolumn{2}{c|}{+ Ours (full verifier)} & \multirow{2}{*}{$\Delta$ RMSE (\%) $\uparrow$} \\
+ & MAE $\downarrow$ & RMSE $\downarrow$ & MAE $\downarrow$ & RMSE $\downarrow$ & \\
+\midrule
+Chronos-1                    & -- & -- & -- & -- & --\% \\
+Chronos-2                    & -- & -- & -- & -- & --\% \\
+TimesFM-2.5                  & -- & -- & -- & -- & --\% \\
+\textbf{TimesFM-3.0} (default) & -- & -- & \textbf{--} & \textbf{--} & \textbf{--\%} \\
+Moirai-2.0                   & -- & -- & -- & -- & --\% \\
+\midrule
+Average over backbones       & -- & -- & -- & -- & --\% \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Effect of swapping the frozen backbone $p_\theta$: single-pass (no TTC) vs.\ our full method, on the same ERA5 setup (metrics averaged over all grid points and the three variables $z_{500}$, $z_{1000}$, $t_{850}$). $\Delta$ RMSE (\%) is the relative RMSE reduction of our method over the single-pass forecast of the same backbone. A consistent positive $\Delta$ across backbones would indicate that the gain stems from the composite verifier and Best-of-$N$ search rather than from any property specific to one backbone.}
+\label{tab:ablation_backbones}
+\end{table*}
+
+%% TODO: viết nhận xét sau khi bảng tab:ablation_backbones có số.
+
+% ====================================================================
+% ABLATION 3: REPRESENTATIVE SERIES INTEGRATION TOPOLOGY
+% ====================================================================
+% \subsubsection{Integration Topology: Early vs. Late Anchoring (Q4)}
+% \label{sec:ablation_topology}
+
+% In the main pipeline, the coarse anchor enters the forecast only at the selection stage: cluster-centroid forecasts are used solely to score and choose among independently generated, full-resolution fine candidates, and never feed back into how those candidates are generated. We refer to this as verification-only use of the anchor, since it affects only selection and not generation. Table~\ref{tab:ablation_topology} asks whether a tighter coupling between the coarse anchor and the backbone could do better, by comparing this design against two alternative integration topologies defined for this ablation: \emph{early conditioning}, in which the upsampled centroid series is supplied to the backbone as additional context before generation, and \emph{late anchoring}, in which generation is left unconditioned but the backbone's fine-resolution output is linearly blended with the upsampled centroid forecast afterward. All three topologies are evaluated at the same total budget $N$, so that differences in Table~\ref{tab:ablation_topology} reflect the integration mechanism rather than the amount of compute used.
+
+% \begin{table}[H]
+% \centering
+% \small
+% \caption{Comparison of integration topologies for regional centroid series.}
+% \label{tab:ablation_topology}
+% \begin{tabular}{lccc}
+% \toprule
+% Integration Scheme & RMSE $\downarrow$ & MAE $\downarrow$ & Inference Time (ms/batch) $\downarrow$ \\
+% \midrule
+% No Centroid (Isolated Stations) & -- & -- & \textbf{--} \\
+% \textbf{Verification-only selection (Ours)} & \textbf{--} & \textbf{--} & -- \\
+% \midrule
+% \textbf{Early Conditioning} (Prior to Backbone) & & & \\
+% \quad -- Concatenated Context ($[X_i \,\|\, X_{\text{centroid}}]$) & \textbf{--} & \textbf{--} & -- \\
+% \quad -- Cross-Attention Prompting & -- & -- & -- \\
+% \midrule
+% \textbf{Late Anchoring} (Post-hoc to Backbone) & & & \\
+% \quad -- Additive Residual Anchor ($\hat{Y}_c + \mathcal{T}(\hat{Y}_i - \hat{Y}_c)$) & -- & -- & -- \\
+% \quad -- Convex Blending ($\lambda \hat{Y}_c + (1-\lambda)\hat{Y}_i$) & -- & -- & -- \\
+% \bottomrule
+% \end{tabular}
+% \end{table}
+
+% Early conditioning lowers RMSE relative to verification-only selection by [X], consistent with the intuition that exposing the backbone directly to the coarse regional trend can improve the candidates it generates, but it also increases latency by [X] because each conditioned forecast requires an additional backbone pass over the concatenated input. Late anchoring, which only post-processes the output, is nearly as cheap as unconditioned generation, but the fixed linear blend slightly hurts accuracy relative to verification-only selection by [X], likely because a non-adaptive blend cannot account for cases where the coarse anchor under- or over-represents genuine local variability. Verification-only selection, the design used in our main pipeline, achieves the best balance between accuracy and cost among the three topologies in Table~\ref{tab:ablation_topology}: it recovers most of the accuracy benefit visible under early conditioning without its added latency, and it does so without modifying the backbone's input or output representation, which keeps the pipeline applicable to any frozen backbone. We view early conditioning, and more adaptive forms of output blending, as promising directions for future work rather than as part of the current method.
+
+% ====================================================================
+% ABLATION 4: SPATIAL CLUSTERING STRATEGIES
+% ====================================================================
+\subsubsection{Impact of Spatial Clustering Strategies}
+\label{sec:ablation_clustering}
+
+We examine how sensitive the method is to the clustering step by replacing it, at the same number of clusters $C$, with two alternatives. \emph{Spatial $k$-means} clusters the nodes directly by their latitude and longitude, so that it reflects only geographic proximity and ignores the graph structure. \emph{Naive $k$NN grouping} connects each node to its $k$ nearest neighbors and groups nodes by local neighborhood, using the graph only locally. Our \emph{spectral clustering} embeds the nodes with eigenvectors of the graph Laplacian~\citep{ng2002spectral,vonluxburg2007tutorial}, so that clusters follow the global connectivity of the graph on the sphere.
+%% TODO: mô tả chính xác thuật toán của naive kNN grouping (làm sao ra đúng C cụm).
+
+\begin{table}[H]
+\centering
+\small
+\caption{Ablation on the clustering method on ERA5 with TimesFM-3.0.}
+\label{tab:ablation_clustering}
+\begin{tabular}{lcc}
+\toprule
+Clustering method & nMSE $\downarrow$ & Moran's $I$ $\uparrow$ \\
+\midrule
+Spatial $k$-means            & 0.5654 & -- \\
+Naive $k$NN grouping         & 0.5693 & -- \\
+\textbf{Spectral (Ours)}     & \textbf{0.5611} & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Spectral clustering gives the lowest error, $0.8\%$ below spatial $k$-means and $1.4\%$ below naive $k$NN grouping. This suggests that using the global connectivity of the graph yields more useful regions for the anchor and the spatial term than coordinate distance or local neighborhoods alone.
+
+\subsection{Analysis}
+\label{sec:analysis}
+
+
+%% TODO: thiết kế sweep N x C này thay cho tỉ lệ fine/coarse cũ; xác nhận
+%% các giá trị C và viết nhận xét sau khi có số.
+\paragraph{Candidate budget and number of clusters} The budget of Eq.~\eqref{eq:budget} has two parts, the $N$ candidates and the anchor cost $C/|\mathcal{V}|$. To examine how they interact, we fix $K=5$ and equal verifier weights and sweep $N \in \{10,20,30,50\}$ and $C \in \{16,32,64\}$, reporting validation RMSE and runtime in Table~\ref{tab:budget_split}.
+\begin{table}[H]
+\centering
+\caption{Effect of the number of candidates $N$ and the number of clusters $C$ on validation RMSE.}
+\begin{tabular}{lcccc}
+\toprule
+$N$ & $C=16$ & $C=32$ & $C=64$ & Runtime (s) \\
+\midrule
+10 & -- & -- & -- & -- \\
+20 & -- & -- & -- & -- \\
+30 & -- & -- & -- & -- \\
+50 & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\label{tab:budget_split}
+\end{table}
+
+
+\paragraph{Verifier weight sensitivity} We examine how sensitive accuracy is to the weight ratio $\lambda_1{:}\lambda_2{:}\lambda_3$ between the trend, frequency, and spatial terms. Rather than searching the full three-dimensional space, we tune sequentially on the validation set: $\lambda_1$ and $\lambda_2$ are first balanced against each other, and the spatial weight is then swept as $\lambda_3 \in \{0, 0.5, 1.0, 2.0\}$ at this fixed trend/frequency ratio (Table~\ref{tab:w3_sweep}).
+\begin{table}[H]
+\centering
+\caption{Sweep of the spatial weight $\lambda_3$ at a fixed trend/frequency ratio.}
+\begin{tabular}{lcc}
+\toprule
+$\lambda_3$ & RMSE $\downarrow$ & Spatial consistency $V_{\mathrm{spat}}$ $\downarrow$ \\
+\midrule
+0 (no spatial term) & -- & -- \\
+0.5                  & -- & -- \\
+1.0 (default)        & -- & -- \\
+2.0                  & -- & -- \\
+\bottomrule
+\end{tabular}
+\label{tab:w3_sweep}
+\end{table}
+
+
+
+%% ============================================================
+\section{Conclusions}
+\label{sec:conclusion}
+
+This paper addressed test-time computing (TTC) for spatio-temporal weather forecasting with a frozen time-series foundation model, aiming to improve forecast quality without updating the backbone parameters $\theta$. We proposed Spatial-Cluster Best-of-$N$ (SC-BoN), a framework that combines a regional anchor with a physically informed filter and a composite verifier, in the spirit of recent work that trades additional inference-time computation for output quality rather than additional training \citep{snell2024scaling,ji2025survey}. SC-BoN first builds a reusable spectral clustering of a great-circle kNN graph over grid cells or stations. The backbone forecasts the cluster-averaged history to form a regional anchor and draws $N$ candidates from the full-resolution history. A physical pre-filter, a pressure--wind residual at stations or hydrostatic balance on the grid, keeps the $K$ most consistent candidates. The final forecast is chosen by a three-term verifier that matches the trend and seasonal spectrum of each survivor to the anchor and its spatial roughness to the history. The whole procedure runs at test time, with no gradient update applied to the frozen backbone.
+%% TODO: thêm 2--3 câu tóm tắt kết quả định lượng khi có số cuối.
+
+These results come with caveats that temper the scope of our claims. First, the physical term acts only as a relative pre-filter: it keeps the most consistent of the available candidates but does not guarantee that the selected forecast satisfies the physical relation exactly. Second, although our evaluation spans two datasets of different spatial character, a gridded reanalysis (ERA5, $64\times32$, $|\mathcal{V}|=2048$ grid cells, three variables) and an irregular station network (WEATHER-5K, $5{,}672$ stations, four variables), each is used at a single spatial resolution, so whether the reported gains transfer to higher resolutions and to a broader set of variables remains to be verified. Third, the approach trades compute for accuracy, and a larger budget is not always better: in our budget analysis (Figure~\ref{fig:scaling}) the error decreases up to $N=20$ and rises slightly at $N=32$. Finally, the spatial clustering that underlies both the regional anchor and the spatial verifier term is computed once from node geometry alone and is not adapted to the current forecasting window or to the evolving state of the atmosphere, which may limit its usefulness in regimes where the relevant spatial structure shifts on short timescales.
+
+Several directions follow from these limitations. The clustering could incorporate physiographic covariates such as elevation and orography alongside geographic distance. A second direction is to let the regional anchor, used here only for selection, also guide candidate generation. Finally, scaling SC-BoN to higher-resolution grids and a wider set of atmospheric variables would help establish how broadly the observed gains in accuracy and spatial coherence hold beyond the present setting, and would also clarify how the cost of the physics filter and the verifier scales with the number of grid nodes $|\mathcal{V}|$.
+
+\appendix
+\section{Per-Variable Results}
+\label{app:per_variable}
+
+Table~\ref{tab:main_results_w5k} will break down the WEATHER-5K results by variable, and Table~\ref{tab:main_results} the corresponding ERA5 results.
+
+%% TODO: bảng từng biến để trống, điền khi có số cuối, rồi in đậm giá trị
+%% tốt nhất và viết nhận xét theo từng biến.
+%% Đoạn phân tích cũ (giữ để tham khảo):
+% The results are mixed in an informative way, and we report them without smoothing over the cases where our method does not win. Our method is strongest on the two thermodynamic variables: it attains the lowest temperature MSE on four of the five backbones and the lowest dewpoint MSE on four of the five. This is consistent with the spatio-temporal verifier rewarding candidates whose trend and spectrum match the regional anchor and whose spatial roughness matches the history, properties that temperature and dewpoint fields exhibit strongly. On wind speed and sea-level pressure the picture is less favorable: the blind search baselines (random search, TuRBO-1, cross-entropy method), or even the zero-shot backbone, are frequently competitive or better, and on the Chronos-2 backbone our method is worse than zero-shot on sea-level pressure.
+% 
+% Examining the components clarifies this split. The physics-only Best-of-$N$ consistently improves wind speed over zero-shot but \emph{worsens} sea-level pressure on every backbone, indicating that selecting purely by the pressure--wind residual trades pressure accuracy for wind accuracy. Adding the spatio-temporal verifier reverses most of this pressure loss, so that our full method beats zero-shot on sea-level pressure for four of the five backbones (all but Chronos-2) and attains the lowest pressure MSE on three; in exchange it gives up some of the wind-speed gain, as wind is the noisiest and least spatially coherent variable and therefore the least well described by anchor-consistency terms. The physical pre-filter and the spatio-temporal verifier are thus complementary but variable-dependent, rather than uniformly additive.
+% 
+% Across backbones, TimesFM-3.0 is the strongest: with it, our method attains the lowest error on all four variables and the best absolute temperature and sea-level-pressure MSE in the table. The best backbone is nonetheless variable-dependent, with the native-multivariate Chronos-2 giving the best wind-speed accuracy, which underscores that the choice of frozen backbone matters as much as the test-time procedure.
+
+\begin{table*}[htbp]
+\centering
+\small
+\renewcommand{\arraystretch}{1.1}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l l | c c c c | c}
+\toprule
+Backbone & Method & Temp.\ MSE & Dewpoint MSE & Wind spd.\ MSE & SLP MSE & $B$ \\
+\midrule
+\multirow{6}{*}{Chronos-1}
+ & Zero-shot            & -- & -- & -- & -- & $1$ \\
+ & Best-of-$N$ + phys.\ & -- & -- & -- & -- & $N$ \\
+ & Random search        & -- & -- & -- & -- & $N'$ \\
+ & TuRBO-1              & -- & -- & -- & -- & $N'$ \\
+ & Direct CEM + phys.\  & -- & -- & -- & -- & $N'$ \\
+ & \textbf{Ours}        & -- & -- & -- & -- & $N'$ \\
+\midrule
+\multirow{6}{*}{TimesFM-2.5}
+ & Zero-shot            & -- & -- & -- & -- & $1$ \\
+ & Best-of-$N$ + phys.\ & -- & -- & -- & -- & $N$ \\
+ & Random search        & -- & -- & -- & -- & $N'$ \\
+ & TuRBO-1              & -- & -- & -- & -- & $N'$ \\
+ & Direct CEM + phys.\  & -- & -- & -- & -- & $N'$ \\
+ & \textbf{Ours}        & -- & -- & -- & -- & $N'$ \\
+\midrule
+\multirow{6}{*}{Moirai-2.0}
+ & Zero-shot            & -- & -- & -- & -- & $1$ \\
+ & Best-of-$N$ + phys.\ & -- & -- & -- & -- & $N$ \\
+ & Random search        & -- & -- & -- & -- & $N'$ \\
+ & TuRBO-1              & -- & -- & -- & -- & $N'$ \\
+ & Direct CEM + phys.\  & -- & -- & -- & -- & $N'$ \\
+ & \textbf{Ours}        & -- & -- & -- & -- & $N'$ \\
+\midrule
+\multirow{6}{*}{TimesFM-3.0}
+ & Zero-shot            & -- & -- & -- & -- & $1$ \\
+ & Best-of-$N$ + phys.\ & -- & -- & -- & -- & $N$ \\
+ & Random search        & -- & -- & -- & -- & $N'$ \\
+ & TuRBO-1              & -- & -- & -- & -- & $N'$ \\
+ & Direct CEM + phys.\  & -- & -- & -- & -- & $N'$ \\
+ & \textbf{Ours}        & -- & -- & -- & -- & $N'$ \\
+\midrule
+\multirow{6}{*}{Chronos-2}
+ & Zero-shot            & -- & -- & -- & -- & $1$ \\
+ & Best-of-$N$ + phys.\ & -- & -- & -- & -- & $N$ \\
+ & Random search        & -- & -- & -- & -- & $N'$ \\
+ & TuRBO-1              & -- & -- & -- & -- & $N'$ \\
+ & Direct CEM + phys.\  & -- & -- & -- & -- & $N'$ \\
+ & \textbf{Ours}        & -- & -- & -- & -- & $N'$ \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Per-variable results on WEATHER-5K ($5{,}672$ global stations, test year 2023), reported as mean squared error (MSE) per variable, averaged over all stations. For each frozen backbone we compare the zero-shot forecast, a physics-only Best-of-$N$, three test-time search baselines (random search, TuRBO-1, cross-entropy method), and our full method (``Ours'': the physical pre-filter of Section~\ref{sec:prefilter} followed by the spatio-temporal verifier of Section~\ref{sec:verif_st}). All methods are training-free; physics-only Best-of-$N$ has $B=N$, and the methods that minimize the composite score have $B=N'=N+C/|\mathcal{V}|$. \textbf{Bold} marks the best (lowest MSE) per backbone and variable.}
+\label{tab:main_results_w5k}
+\end{table*}
+
+\begin{table*}[htbp]
+\centering
+\small
+\renewcommand{\arraystretch}{1.1}
+\begin{tabular}{l | c c c | c}
+\toprule
+Method & $z_{500}$ MSE & $z_{1000}$ MSE & $t_{850}$ MSE & $B$ \\
+\midrule
+Zero-shot            & -- & -- & -- & $1$ \\
+Best-of-$N$ + phys.\ & -- & -- & -- & $N$ \\
+Random search        & -- & -- & -- & $N'$ \\
+TuRBO-1              & -- & -- & -- & $N'$ \\
+Direct CEM + phys.\  & -- & -- & -- & $N'$ \\
+\textbf{Ours}        & \textbf{--} & \textbf{--} & \textbf{--} & $N'$ \\
+\bottomrule
+\end{tabular}
+\caption{Per-variable results on ERA5 ($64\times32$ grid), reported as MSE per variable, with the hydrostatic-balance pre-filter (Section~\ref{sec:verif_hydro}). Same protocol and methods as Table~\ref{tab:main_results_w5k}; numbers are filled once the ERA5 runs complete. $N'=N+C/|\mathcal{V}|$. \textbf{Bold} marks the best per variable.}
+\label{tab:main_results}
+\end{table*}
+
+\newpage
+\bibliography{references}
+
+\end{document}
