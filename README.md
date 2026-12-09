@@ -261,30 +261,4 @@ Trường chính trong JSON: `nmse`, `nmse_per_var`, `mae_per_var`, `rmse_per_va
 | Clustering | 3 cách gom cụm | `STAGES=cluster` |
 | Sweep `λ3` | `spatial` với `--w-spatial` khác nhau | `STAGES=lambda` |
 
----
 
-## 9. Ghi chú triển khai (giá trị thực tế của code)
-
-- **Candidate** được lấy từ quantile head rồi nội suy nghịch đảo CDF theo một ma trận uniform
-  tương quan kiểu Gaussian copula AR(1), dùng **chung** giữa các biến để candidate thứ `j` là một
-  kịch bản nhất quán; phần tử cuối của pool là median và được báo cáo là `greedy`.
-- **Anchor** là **một** forecast mỗi cụm (median của quantile head), cùng độ phân giải thời gian
-  với candidate; không hạ mẫu thời gian, không sampling nhiều anchor.
-- **Physics pre-filter** chấm residual ở **thang ô/trạm**, không gộp cụm.
-- **V_spat** trong code chia thêm cho `Q_hist` để các biến đóng góp cùng thang đo khi cộng dồn.
-- **Clustering**: ERA5 dùng affinity Gaussian; mạng trạm WEATHER-5K dùng affinity kNN **nhị phân**
-  cho bước spectral (Gaussian dùng chung một σ bị suy biến vì mật độ trạm rất không đều), nhưng
-  `W` Gaussian vẫn được dùng cho số hạng spatial và Moran's I ở cả hai dataset.
-- **Search baseline** decode offset trên nền zero-shot, broadcast cho mọi node; objective =
-  `E + phys_weight · V_phys / phys_scale` (mặc định `phys_weight=1.0`).
-- Giá trị mặc định hiện tại của code: `K=10`, `κ=7`, `k=8` (ERA5) / `12` (WEATHER-5K),
-  `C=32` (ERA5) / `64` (WEATHER-5K), `λ=1:1:1`, DTW không ràng buộc.
-
----
-
-## 10. Trích dẫn & giấy phép
-
-- Phương pháp: xem `paper/elsarticle-template-num.tex` trong repo này.
-- WEATHER-5K: Han et al., *WEATHER-5K* (arXiv:2406.14399).
-- TimesFM-3.0 phát hành dưới **giấy phép phi thương mại**; Moirai-2.0 dưới CC-BY-NC-4.0.
-  Kiểm tra lại điều khoản trước khi dùng cho mục đích thương mại.
