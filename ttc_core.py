@@ -499,8 +499,16 @@ def anchor_from_quantiles(q_by_var, levels, horizon):
 def compute_energies_cluster(pool, anchors, e_phys, labels, n_clusters, hist_rough,
                              vars_, kernel_fine, W,
                              weights: VerifierWeights | None = None,
-                             freq_mode: str = "mag4") -> UnitEnergies:
+                             freq_mode: str = "mag4",
+                             relative: bool = False) -> UnitEnergies:
     """Verifier theo BAN THAO Overleaf moi nhat, tinh o cap TRUONG.
+
+    relative=True: chia V_trend va V_freq cho thang lay tu CHINH anchor cua
+    cua so (mean|trend| va cong suat pho thap cua seasonal). Muc dich: ba so
+    hang cung khong thu nguyen truoc khi cong voi lambda, giong dung cach
+    V_spat da lam tu truoc (chia Q_hist). Thang nay khong phu thuoc pool va
+    khong phu thuoc candidate nao khac, nen diem van la ham co dinh cua MOT
+    candidate -> dung duoc cho search baseline. Xem score_norm="rel".
 
     pool      : dict var -> (V, N, F)   candidate o do phan giai day du
     anchors   : dict var -> (C, F)      MOT anchor moi cum, CUNG do phan giai F
@@ -530,14 +538,32 @@ def compute_energies_cluster(pool, anchors, e_phys, labels, n_clusters, hist_rou
         G = np.stack([aggregate_to_clusters(P[:, j, :], labels, n_clusters)
                       for j in range(N)], axis=0)
         anch_dec = [moving_avg_decompose(A[c], kernel_fine) for c in range(C)]
+        # [MOI] Thang chuan hoa cho V_trend / V_freq khi relative=True. Lay tu
+        # chinh anchor cua cua so: mean|trend| va cong suat pho thap cua
+        # seasonal. Khong phu thuoc pool, khong phu thuoc candidate khac.
+        if relative:
+            t_scale = [float(np.mean(np.abs(ta))) + 1e-12 for ta, _ in anch_dec]
+            if freq_mode == "fredf":
+                f_scale = [float(np.mean(np.abs(np.fft.rfft(sa)))) + 1e-12
+                           for _, sa in anch_dec]
+            else:
+                f_scale = [float(np.mean(np.abs(np.fft.rfft(sa))[:4] ** 2)) + 1e-12
+                           for _, sa in anch_dec]
+        else:
+            t_scale = f_scale = None
         for j in range(N):
             t_sum = 0.0
             f_sum = 0.0
             for c in range(C):
                 tj, sj = moving_avg_decompose(G[j, c], kernel_fine)
                 ta, sa = anch_dec[c]
-                t_sum += dtw_distance(tj, ta)
-                f_sum += fft_lowfreq_dist(sj, sa, mode=freq_mode)
+                d_t = dtw_distance(tj, ta)
+                d_f = fft_lowfreq_dist(sj, sa, mode=freq_mode)
+                if relative:
+                    d_t /= t_scale[c]
+                    d_f /= f_scale[c]
+                t_sum += d_t
+                f_sum += d_f
             e_trend[j] += t_sum / C
             e_freq[j] += f_sum / C
         # E_spatial: do tho cua Y_local, so voi Q_hist cua chinh bien do.
@@ -577,7 +603,13 @@ def energy_vectors(en: UnitEnergies, score_norm: str = "none"):
         return en.z_trend, en.z_freq, en.z_spatial
     if score_norm == "none":
         return en.e_trend, en.e_freq, en.e_spatial
-    raise ValueError(f"score_norm khong ho tro: {score_norm!r} (dung 'none' hoac 'z')")
+    if score_norm == "rel":
+        # e_trend/e_freq da duoc chia cho thang lay tu anchor ngay khi dung
+        # (compute_energies_cluster(relative=True)); e_spatial da la ti le
+        # tuong doi tu truoc. Ca ba cung khong thu nguyen.
+        return en.e_trend, en.e_freq, en.e_spatial
+    raise ValueError(f"score_norm khong ho tro: {score_norm!r} "
+                     f"(dung 'none', 'rel' hoac 'z')")
 
 
 def select_indices(en: UnitEnergies, k_physics: int, n_candidates: int,

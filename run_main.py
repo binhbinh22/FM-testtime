@@ -694,7 +694,7 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
                          do_oracle=True, ablation="leave_one_out",
                          score_norm="none", search_names=(),
                          n_basis=3, bound_scale=0.3, phys_weight=1.0,
-                         freq_mode="mag4"):
+                         freq_mode="mag4", dump_energies=False):
     """Chay 1 cua so theo BAN THAO Overleaf 4/12: mot anchor moi cum o cung do
     phan giai thoi gian, chon MOT candidate cho CA TRUONG.
 
@@ -732,7 +732,8 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
         for v in vars_}
     en = tc.compute_energies_cluster(pool, anchors, e_phys, labels, n_clusters,
                                      hist_rough, vars_, kernel_fine, W, weights,
-                                     freq_mode=freq_mode)
+                                     freq_mode=freq_mode,
+                                     relative=(score_norm == "rel"))
 
     variants = (tc.CUMULATIVE_VARIANTS if ablation == "cumulative"
                 else tc.LEAVE_ONE_OUT_VARIANTS)
@@ -743,6 +744,19 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
     sel.update(tc.select_variants(en, n_candidates=n_samples, k_physics=k_physics,
                                   variants=variants, rng=rng,
                                   score_norm=score_norm))
+    if dump_energies:
+        med = int(n_samples - 1)
+        print(f"[energies] N={n_samples} K={k_physics} median_idx={med} "
+              f"score_norm={score_norm} (median = candidate cua greedy)")
+        for nm, arr in (("e_phys", en.e_phys), ("e_trend", en.e_trend),
+                        ("e_freq", en.e_freq), ("e_spatial", en.e_spatial)):
+            a = np.asarray(arr, dtype=np.float64)
+            print(f"  {nm:9s} argmin={int(np.argmin(a)):3d} "
+                  f"min={a.min():.6g} max={a.max():.6g} "
+                  f"at_median={a[med]:.6g} ratio_max_min="
+                  f"{(a.max() / (abs(a.min()) + 1e-30)):.4g}")
+        print(f"  selected={{"
+              + ", ".join(f"{m}: {int(j)}" for m, j in sel.items()) + "}")
 
     # 4. Baseline search test-time (tuy chon): cung pool, cung budget N.
     t_search = time.time()
@@ -833,10 +847,18 @@ def main(argv=None):
                    help="so buoc lich su L_H (vd --history 48); None = theo DATASET_CFG")
     p.add_argument("--prediction", type=int, default=None,
                    help="so buoc du bao L_F (vd --prediction 24); None = theo DATASET_CFG")
-    p.add_argument("--score-norm", default="none", choices=["none", "z"],
+    p.add_argument("--score-norm", default="none", choices=["none", "z", "rel"],
                    help="cach gop 3 so hang verifier: 'none' = gia tri tho, khop Eq. "
-                        "(composite) cua ban thao 4/12; 'z' = z-chuan hoa trong pool "
-                        "(, KHONG dung duoc cho search)")
+                        "(composite) cua ban thao 4/12; 'rel' = chia V_trend/V_freq "
+                        "cho thang lay tu anchor (V_spat da tuong doi tu truoc) nen "
+                        "ca ba cung khong thu nguyen va lambda=1:1:1 moi co nghia, "
+                        "diem van la ham co dinh cua mot candidate nen dung duoc cho "
+                        "search; 'z' = z-chuan hoa trong pool (KHONG dung duoc cho "
+                        "search)")
+    p.add_argument("--dump-energies", action="store_true",
+                   help="in e_trend/e_freq/e_spatial: argmin tung so hang, min/max, "
+                        "gia tri tai candidate median, va chi so candidate duoc chon. "
+                        "Dung de chan doan vi sao cac hang lua chon trung nhau.")
     p.add_argument("--freq-mode", default="mag4", choices=list(tc.FREQ_MODES),
                    help="dang cua so hang V_freq: 'mag4' = MSE magnitude cua 4 he so "
                         "rFFT dau (bo pha, dang da chay); 'fredf' = |rFFT(a)-rFFT(b)| "
@@ -1023,7 +1045,8 @@ def main(argv=None):
                 rng, W, do_oracle=True, ablation=args.ablation,
                 score_norm=args.score_norm, search_names=search_names,
                 n_basis=args.search_basis, bound_scale=args.search_bound_scale,
-                phys_weight=args.search_phys_weight, freq_mode=args.freq_mode)
+                phys_weight=args.search_phys_weight, freq_mode=args.freq_mode,
+                dump_energies=args.dump_energies)
             tacc.append(res.pop("__timing__", {}))
             search_info = res.pop("__search_info__", {})
 
