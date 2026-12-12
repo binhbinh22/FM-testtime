@@ -741,6 +741,132 @@ def select_variants(en: UnitEnergies, n_candidates: int, k_physics: int,
 
 
 # ---------------------------------------------------------------------------
+# Chon theo TUNG O (ban kernel era5_arch_hydro:396-450)
+# ---------------------------------------------------------------------------
+# Khac ban chon theo TRUONG o tren: moi o co bo nang luong rieng va tu chon
+# candidate cho no. Dung khi can tai lap cach chon cua kernel cu, va khi
+# candidate duoc dinh nghia la "du bao tai MOT vi tri".
+
+def compute_energies_per_unit(pool, anchors, e_phys_unit, labels, n_clusters,
+                              hist_w, vars_, kernel_fine, W,
+                              freq_mode: str = "mag4",
+                              relative: bool = False) -> UnitEnergies:
+    """Nang luong verifier theo TUNG O. Tra UnitEnergies voi e_* shape (V, N).
+
+    pool        : dict var -> (V, N, F)
+    anchors     : dict var -> (C, F)   anchor vung, cung do phan giai F
+    e_phys_unit : (V, N) diem physics tung o (xem run_main.physics_per_unit)
+    hist_w      : dict var -> (V, H) lich su, lam moc do lech cua o so voi nen cum
+    W           : giu de dong bo API (ban theo o khong dung Dirichlet)
+
+        V_trend(i,j) = DTW(trend(x_ij), trend(anchor_c(i)))
+        V_freq(i,j)  = d_spectral(seas(x_ij), seas(anchor_c(i)))
+        V_spat(i,j)  = |dev_ij - ref_dev_i| / ref_dev_i
+                       dev_ij   = mean_t |x_ij(t) - bg_fore_c(t)|
+                       ref_dev_i = mean_t |hist_i(t) - bg_hist_c(t)|
+    voi c = cum cua o i, bg_fore_c = median du bao greedy trong cum,
+    bg_hist_c = median lich su trong cum. Nguon: era5_arch_hydro:381-389, 421-426.
+
+    relative=True: chia V_trend/V_freq cho thang lay tu anchor (nhu ban theo
+    truong), de ba so hang cung khong thu nguyen.
+    """
+    lab = np.asarray(labels).reshape(-1)
+    V = int(lab.size)
+    N = int(np.asarray(e_phys_unit).shape[1])
+    e_trend = np.zeros((V, N))
+    e_freq = np.zeros((V, N))
+    e_spatial = np.zeros((V, N))
+
+    for v in vars_:
+        P = np.asarray(pool[v], dtype=np.float64)      # (V, N, F)
+        A = np.asarray(anchors[v], dtype=np.float64)   # (C, F)
+        H = np.asarray(hist_w[v], dtype=np.float64)    # (V, Hh)
+        C, F_ = A.shape
+        anch_dec = [moving_avg_decompose(A[c], kernel_fine) for c in range(C)]
+        # nen cum: du bao greedy (candidate cuoi) va lich su
+        bg_fore = np.zeros((C, F_))
+        ref_dev = np.zeros(V)
+        for c, mem in enumerate(cluster_members(lab, C)):
+            if mem.size == 0:
+                continue
+            bg_fore[c] = np.median(P[mem, N - 1, :], axis=0)
+            hc = np.median(H[mem], axis=0)
+            ref_dev[mem] = np.mean(np.abs(H[mem] - hc[None, :]), axis=1)
+        if relative:
+            t_scale = np.array([np.mean(np.abs(ta)) + 1e-12 for ta, _ in anch_dec])
+            if freq_mode == "fredf":
+                f_scale = np.array([np.mean(np.abs(np.fft.rfft(sa))) + 1e-12
+                                    for _, sa in anch_dec])
+            else:
+                f_scale = np.array([np.mean(np.abs(np.fft.rfft(sa))[:4] ** 2) + 1e-12
+                                    for _, sa in anch_dec])
+        for i in range(V):
+            c = int(lab[i])
+            ta, sa = anch_dec[c]
+            for j in range(N):
+                tj, sj = moving_avg_decompose(P[i, j], kernel_fine)
+                d_t = dtw_distance(tj, ta)
+                d_f = fft_lowfreq_dist(sj, sa, mode=freq_mode)
+                if relative:
+                    d_t /= t_scale[c]
+                    d_f /= f_scale[c]
+                e_trend[i, j] += d_t
+                e_freq[i, j] += d_f
+            dev = np.mean(np.abs(P[i] - bg_fore[c][None, :]), axis=1)
+            e_spatial[i] += np.abs(dev - ref_dev[i]) / (ref_dev[i] + 1e-6)
+
+    return UnitEnergies(e_phys=np.asarray(e_phys_unit, dtype=np.float64),
+                        e_trend=e_trend, e_freq=e_freq, e_spatial=e_spatial)
+
+
+def select_per_unit(en: UnitEnergies, k_physics: int, n_candidates: int,
+                    variants=None, weights: VerifierWeights | None = None,
+                    pool_for_oracle=None, gt=None, score_norm: str = "none",
+                    rng=None) -> dict:
+    """Chon RIENG cho tung o. Tra dict ten hang -> (V,) chi so candidate.
+
+    Cung bo luat nhu select_indices + select_variants, nhung pre-filter va
+    argmin chay doc lap tren tung o. Hang "oracle" la candidate tot nhat cho
+    tung o theo MSE that.
+    """
+    weights = weights or VerifierWeights()
+    z_t, z_f, z_s = energy_vectors(en, score_norm)
+    e_phys = np.asarray(en.e_phys, dtype=np.float64)
+    V = int(e_phys.shape[0])
+    k = int(max(1, min(k_physics, n_candidates)))
+    keep = np.argsort(e_phys, axis=1)[:, :k]                      # (V, k)
+    full = np.broadcast_to(np.arange(n_candidates), (V, n_candidates))
+    rows = np.arange(V)
+
+    def pick(energy, allowed):
+        return allowed[rows, np.argmin(np.take_along_axis(energy, allowed, axis=1),
+                                       axis=1)]
+
+    out = {
+        "bon_physics": np.argmin(e_phys, axis=1),
+        "trend": pick(weights.trend * z_t, keep),
+        "frequency": pick(weights.trend * z_t + weights.freq * z_f, keep),
+        "spatial": pick(weights.trend * z_t + weights.freq * z_f
+                        + weights.spatial * z_s, keep),
+    }
+    if pool_for_oracle is not None and gt is not None:
+        jmse = np.zeros((V, n_candidates))
+        for v, arr in pool_for_oracle.items():
+            a = np.asarray(arr, dtype=np.float64)        # (V, N, F)
+            g = np.asarray(gt[v], dtype=np.float64)      # (V, F)
+            jmse += np.mean((a - g[:, None, :]) ** 2, axis=2)
+        out["oracle"] = np.argmin(jmse, axis=1)
+    for name, w, use_filter in (variants if variants is not None
+                                else LEAVE_ONE_OUT_VARIANTS):
+        allowed = keep if use_filter else full
+        energy = (w["trend"] * z_t + w["freq"] * z_f + w["spatial"] * z_s)
+        out[name] = pick(energy, allowed)
+    if rng is not None:
+        out["random_selection"] = keep[rows, rng.integers(0, k, size=V)]
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Moran's I (nhat quan khong gian)
 # ---------------------------------------------------------------------------
 

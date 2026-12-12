@@ -613,6 +613,31 @@ def node_physics_score(pool, alpha_by_unit, cfg, j):
                           for i in range(P.shape[0])]))
 
 
+def physics_per_unit(pool, alpha_by_unit, cfg):
+    """[MOI] Physics residual theo TUNG O, shape (V, N). Dung cho che do
+    chon theo o (`--select-scope unit`).
+
+    node_physics_score() o tren lay TRUNG BINH qua moi o nen chi con (N,) - mat
+    thong tin tung o. Ban nay giu nguyen tung o, cung cong thuc:
+        hydrostatic: r = (z500 - z1000) - R_dry * t850 * ln2, diem = mean_t r^2
+        pw         : mean_t (dP - alpha_i dV)^2, alpha rieng tung tram
+    """
+    if cfg["physics"] == "hydrostatic":
+        r = (np.asarray(pool["z500"], dtype=np.float64)
+             - np.asarray(pool["z1000"], dtype=np.float64)
+             - tc.R_DRY * np.asarray(pool["t850"], dtype=np.float64) * tc.LN2)
+        return np.mean(r ** 2, axis=2)                   # (V, N)
+    P = np.asarray(pool["SLP"], dtype=np.float64)        # (V, N, F)
+    Wd = np.asarray(pool["WND_RATE"], dtype=np.float64)
+    V, N = P.shape[0], P.shape[1]
+    out = np.zeros((V, N))
+    for i in range(V):
+        a = float(alpha_by_unit[i])
+        for j in range(N):
+            out[i, j] = tc.pw_score(P[i, j], Wd[i, j], a)
+    return out
+
+
 def temporal_basis(horizon, n_basis):
     """K ham co so tron tru (DCT-I) tren horizon -> (horizon, K). Cot 0 = hang so.
     Nguon: chronos1_multivar/search_baselines.py:43-49."""
@@ -694,7 +719,8 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
                          do_oracle=True, ablation="leave_one_out",
                          score_norm="none", search_names=(),
                          n_basis=3, bound_scale=0.3, phys_weight=1.0,
-                         freq_mode="mag4", dump_energies=False):
+                         freq_mode="mag4", dump_energies=False,
+                         select_scope="field"):
     """Chay 1 cua so theo BAN THAO Overleaf 4/12: mot anchor moi cum o cung do
     phan giai thoi gian, chon MOT candidate cho CA TRUONG.
 
@@ -730,33 +756,58 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
     hist_rough = {v: tc.normalized_dirichlet(
         tc.within_cluster_residual(hist_w[v], labels, n_clusters), W)
         for v in vars_}
-    en = tc.compute_energies_cluster(pool, anchors, e_phys, labels, n_clusters,
-                                     hist_rough, vars_, kernel_fine, W, weights,
-                                     freq_mode=freq_mode,
-                                     relative=(score_norm == "rel"))
-
     variants = (tc.CUMULATIVE_VARIANTS if ablation == "cumulative"
                 else tc.LEAVE_ONE_OUT_VARIANTS)
-    sel = tc.select_indices(en, k_physics, n_samples, weights=weights,
-                            pool_for_oracle=pool if do_oracle else None,
-                            gt={v: gt_w[v] for v in vars_} if do_oracle else None,
-                            score_norm=score_norm)
-    sel.update(tc.select_variants(en, n_candidates=n_samples, k_physics=k_physics,
-                                  variants=variants, rng=rng,
-                                  score_norm=score_norm))
+    if select_scope == "unit":
+        # [MOI] Chon RIENG tung o: nang luong va pre-filter tinh theo o, nhu
+        # kernel era5_arch_hydro:396-450.
+        e_phys_unit = physics_per_unit(pool, alpha_by_unit, cfg)
+        en = tc.compute_energies_per_unit(pool, anchors, e_phys_unit, labels,
+                                          n_clusters, hist_w, vars_, kernel_fine, W,
+                                          freq_mode=freq_mode,
+                                          relative=(score_norm == "rel"))
+        sel = tc.select_per_unit(en, k_physics, n_samples, variants=variants,
+                                 weights=weights,
+                                 pool_for_oracle=pool if do_oracle else None,
+                                 gt={v: gt_w[v] for v in vars_} if do_oracle else None,
+                                 score_norm=score_norm, rng=rng)
+    else:
+        en = tc.compute_energies_cluster(pool, anchors, e_phys, labels, n_clusters,
+                                         hist_rough, vars_, kernel_fine, W, weights,
+                                         freq_mode=freq_mode,
+                                         relative=(score_norm == "rel"))
+        sel = tc.select_indices(en, k_physics, n_samples, weights=weights,
+                                pool_for_oracle=pool if do_oracle else None,
+                                gt={v: gt_w[v] for v in vars_} if do_oracle else None,
+                                score_norm=score_norm)
+        sel.update(tc.select_variants(en, n_candidates=n_samples, k_physics=k_physics,
+                                      variants=variants, rng=rng,
+                                      score_norm=score_norm))
     if dump_energies:
         med = int(n_samples - 1)
-        print(f"[energies] N={n_samples} K={k_physics} median_idx={med} "
-              f"score_norm={score_norm} (median = candidate cua greedy)")
-        for nm, arr in (("e_phys", en.e_phys), ("e_trend", en.e_trend),
-                        ("e_freq", en.e_freq), ("e_spatial", en.e_spatial)):
-            a = np.asarray(arr, dtype=np.float64)
-            print(f"  {nm:9s} argmin={int(np.argmin(a)):3d} "
-                  f"min={a.min():.6g} max={a.max():.6g} "
-                  f"at_median={a[med]:.6g} ratio_max_min="
-                  f"{(a.max() / (abs(a.min()) + 1e-30)):.4g}")
-        print(f"  selected={{"
-              + ", ".join(f"{m}: {int(j)}" for m, j in sel.items()) + "}")
+        print(f"[energies] scope={select_scope} N={n_samples} K={k_physics} "
+              f"median_idx={med} score_norm={score_norm} (median = greedy)")
+        if select_scope == "unit":
+            for nm, arr in (("e_phys", en.e_phys), ("e_trend", en.e_trend),
+                            ("e_freq", en.e_freq), ("e_spatial", en.e_spatial)):
+                a = np.asarray(arr, dtype=np.float64)          # (V, N)
+                am = np.argmin(a, axis=1)
+                print(f"  {nm:9s} argmin==median o {int(np.sum(am == med))}"
+                      f"/{a.shape[0]} | min={a.min():.6g} max={a.max():.6g}")
+            for m, j in sel.items():
+                jj = np.asarray(j)
+                print(f"  {m:18s} chon median o {int(np.sum(jj == med))}/{jj.size}"
+                      f" | so candidate khac nhau: {len(np.unique(jj))}")
+        else:
+            for nm, arr in (("e_phys", en.e_phys), ("e_trend", en.e_trend),
+                            ("e_freq", en.e_freq), ("e_spatial", en.e_spatial)):
+                a = np.asarray(arr, dtype=np.float64)
+                print(f"  {nm:9s} argmin={int(np.argmin(a)):3d} "
+                      f"min={a.min():.6g} max={a.max():.6g} "
+                      f"at_median={a[med]:.6g} ratio_max_min="
+                      f"{(a.max() / (abs(a.min()) + 1e-30)):.4g}")
+            print(f"  selected={{"
+                  + ", ".join(f"{m}: {int(j)}" for m, j in sel.items()) + "}")
 
     # 4. Baseline search test-time (tuy chon): cung pool, cung budget N.
     t_search = time.time()
@@ -798,8 +849,14 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
     search_s = time.time() - t_search
     verifier_s = time.time() - t_ver
 
-    results = {m: {v: pool[v][:, j, :].copy() for v in vars_}
-               for m, j in sel.items()}
+    if select_scope == "unit":
+        # Moi o lay candidate rieng: pool[v][i, j_i, :] -> (V, F)
+        rows = np.arange(n_units)
+        results = {m: {v: pool[v][rows, np.asarray(j, dtype=int), :].copy()
+                       for v in vars_} for m, j in sel.items()}
+    else:
+        results = {m: {v: pool[v][:, j, :].copy() for v in vars_}
+                   for m, j in sel.items()}
     results.update(extra)
     greedy = {v: pool[v][:, n_samples - 1, :].copy() for v in vars_}
     sel_field = {m: {v: results[m][v].astype(np.float32) for v in vars_}
@@ -859,6 +916,12 @@ def main(argv=None):
                    help="in e_trend/e_freq/e_spatial: argmin tung so hang, min/max, "
                         "gia tri tai candidate median, va chi so candidate duoc chon. "
                         "Dung de chan doan vi sao cac hang lua chon trung nhau.")
+    p.add_argument("--select-scope", default="field", choices=["field", "unit"],
+                   help="pham vi chon candidate: 'field' = MOT candidate cho ca "
+                        "truong (thiet ke run_main hien tai); 'unit' = chon RIENG "
+                        "cho tung o, nhu kernel era5_arch_hydro:396-450 va nhu dinh "
+                        "nghia 'candidate = du bao tai mot vi tri' trong ban thao. "
+                        "Che do 'unit' bo qua search baseline (chung la field-level).")
     p.add_argument("--freq-mode", default="mag4", choices=list(tc.FREQ_MODES),
                    help="dang cua so hang V_freq: 'mag4' = MSE magnitude cua 4 he so "
                         "rFFT dau (bo pha, dang da chay); 'fredf' = |rFFT(a)-rFFT(b)| "
@@ -917,6 +980,14 @@ def main(argv=None):
                if s not in tc.SEARCH_REGISTRY and s not in ("bon_quantile", "bon_sample")]
     if unknown:
         raise SystemExit(f"--search-baselines khong ho tro: {unknown}")
+    if args.select_scope == "unit" and search_names:
+        print("!!! CANH BAO: --select-scope unit chon theo tung o, con search "
+              "baseline (random_search/cem/turbo1) sinh MOT truong cho ca luoi. "
+              "Hai loai nay khong so sanh truc tiep duoc; cot search chi de tham "
+              "chieu.")
+    if args.select_scope == "unit" and args.score_norm == "z":
+        print("!!! CANH BAO: score_norm='z' chuan hoa trong pool va khong dung "
+              "duoc voi search; voi che do unit thi z tinh rieng tung o.")
 
     os.makedirs(args.out_dir, exist_ok=True)
     weights = tc.VerifierWeights(args.w_trend, args.w_freq, args.w_spatial)
@@ -1046,7 +1117,7 @@ def main(argv=None):
                 score_norm=args.score_norm, search_names=search_names,
                 n_basis=args.search_basis, bound_scale=args.search_bound_scale,
                 phys_weight=args.search_phys_weight, freq_mode=args.freq_mode,
-                dump_energies=args.dump_energies)
+                dump_energies=args.dump_energies, select_scope=args.select_scope)
             tacc.append(res.pop("__timing__", {}))
             search_info = res.pop("__search_info__", {})
 
