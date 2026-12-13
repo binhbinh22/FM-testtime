@@ -714,6 +714,51 @@ def run_search_baseline(name, base_field, hist_w, anchors, labels, n_clusters,
                    "n_queries": int(res["n_queries"])}
 
 
+def _sync():
+    """[MOI] Dong bo CUDA truoc khi doc dong ho.
+
+    Kernel CUDA chay async: neu khong synchronize thi `time.time()` do thoi
+    diem lenh duoc xep hang chu khong phai thoi diem tinh xong, va so forward
+    se bi tinh thieu.
+    """
+    try:
+        import torch  # noqa: PLC0415
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+    except Exception:
+        pass
+
+
+def _reset_peak_mem():
+    """[MOI] Bat dau do lai dinh bo nho GPU cho cua so nay."""
+    try:
+        import torch  # noqa: PLC0415
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+    except Exception:
+        pass
+
+
+def _peak_mem_mb():
+    """[MOI] (peak GPU MB, peak RSS tien trinh MB). GPU None neu khong co CUDA.
+
+    Tren Linux `ru_maxrss` tinh bang KB.
+    """
+    gpu = None
+    try:
+        import torch  # noqa: PLC0415
+        if torch.cuda.is_available():
+            gpu = float(torch.cuda.max_memory_allocated() / 2 ** 20)
+    except Exception:
+        pass
+    import resource  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+    rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    # Linux: KB. macOS: byte.
+    cpu = rss / 1024.0 if sys.platform != "darwin" else rss / 2 ** 20
+    return gpu, cpu
+
+
 def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_unit,
                          n_samples, k_physics, kernel_fine, weights, rng, W,
                          do_oracle=True, ablation="leave_one_out",
@@ -734,17 +779,25 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
     n_clusters = len(members)
     F = cfg["prediction_steps"]
     t_start = time.time()
+    _reset_peak_mem()
 
     # 1. Fine branch: |V| chuoi song song o do phan giai day du.
+    # [SUA do thoi gian] Tach fine forward khoi anchor forward: truoc day mot
+    # dong ho `t_bb` trum ca hai nen "backbone_s" gop ca hai loai goi.
     q_pool = {}
     levels = None
     t_bb = time.time()
     for v in vars_:
         Q, levels = adapter.quantiles([hist_w[v][i] for i in range(n_units)], F)
         q_pool[v] = Q
+    _sync()
+    fine_s = time.time() - t_bb
     # 2. Coarse branch: MOT anchor moi cum, cung do phan giai F.
+    t_anc = time.time()
     anchors = build_cluster_anchors(adapter, hist_w, labels, n_clusters, F)
-    backbone_s = time.time() - t_bb
+    _sync()
+    anchor_s = time.time() - t_anc
+    backbone_s = fine_s + anchor_s
 
     u = tc.copula_u(n_samples - 1, F, rng)
     pool = tc.build_pool_from_quantiles(q_pool, levels, n_samples, rng, u_shared=u)
@@ -798,6 +851,31 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
                 jj = np.asarray(j)
                 print(f"  {m:18s} chon median o {int(np.sum(jj == med))}/{jj.size}"
                       f" | so candidate khac nhau: {len(np.unique(jj))}")
+            # [MOI] Verifier co skill khong? Tuong quan giua tung so hang va
+            # MSE that theo TUNG O. Diem thap phai di voi sai so thap -> tuong
+            # quan DUONG la tot. Neu ~0 hoac am thi doi trong so vo nghia.
+            from scipy.stats import spearmanr  # noqa: PLC0415
+
+            mse_u = np.zeros((n_units, n_samples))
+            for v in vars_:
+                mse_u += np.mean((np.asarray(pool[v], dtype=np.float64)
+                                  - np.asarray(gt_w[v], dtype=np.float64)[:, None, :]
+                                  ) ** 2, axis=2)
+            comp = (weights.trend * en.e_trend + weights.freq * en.e_freq
+                    + weights.spatial * en.e_spatial)
+            for nm, arr in (("e_phys", en.e_phys), ("e_trend", en.e_trend),
+                            ("e_freq", en.e_freq), ("e_spatial", en.e_spatial),
+                            ("composite", comp)):
+                a = np.asarray(arr, dtype=np.float64)
+                cs = []
+                for i in range(n_units):
+                    if a[i].std() > 0 and mse_u[i].std() > 0:
+                        cs.append(float(spearmanr(a[i], mse_u[i]).statistic))
+                cs = np.asarray(cs)
+                print(f"  corr({nm:9s}, MSE that) tung o: mean={np.nanmean(cs):+.4f}"
+                      f" median={np.nanmedian(cs):+.4f}"
+                      f" | so o co corr<0 (diem thap di voi loi cao): "
+                      f"{int(np.sum(cs < 0))}/{cs.size}")
         else:
             for nm, arr in (("e_phys", en.e_phys), ("e_trend", en.e_trend),
                             ("e_freq", en.e_freq), ("e_spatial", en.e_spatial)):
@@ -808,6 +886,11 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
                       f"{(a.max() / (abs(a.min()) + 1e-30)):.4g}")
             print(f"  selected={{"
                   + ", ".join(f"{m}: {int(j)}" for m, j in sel.items()) + "}")
+
+    # [SUA do thoi gian] Dong ho verifier dung TRUOC khoi search. Truoc day no
+    # chay tiep qua khoi search nen "verifier_s" cong ca thoi gian CEM/TuRBO.
+    _sync()
+    verifier_s = time.time() - t_ver
 
     # 4. Baseline search test-time (tuy chon): cung pool, cung budget N.
     t_search = time.time()
@@ -846,8 +929,8 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
                 n_basis, bound_scale, phys_weight, phys_scale, freq_mode)
             extra[nm] = {v: field[v].astype(np.float32) for v in vars_}
             search_info[nm] = info
+    _sync()
     search_s = time.time() - t_search
-    verifier_s = time.time() - t_ver
 
     if select_scope == "unit":
         # Moi o lay candidate rieng: pool[v][i, j_i, :] -> (V, F)
@@ -862,15 +945,26 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
     sel_field = {m: {v: results[m][v].astype(np.float32) for v in vars_}
                  for m in list(results)}
     sel_field["greedy"] = {v: greedy[v].astype(np.float32) for v in vars_}
+    _sync()
+    peak_gpu_mb, peak_cpu_mb = _peak_mem_mb()
     results["__timing__"] = {
         "backbone_s": float(backbone_s),
+        "fine_s": float(fine_s),
+        "anchor_s": float(anchor_s),
         "verifier_s": float(verifier_s),
         "search_s": float(search_s),
         "total_s": float(time.time() - t_start),
         "n_units": int(n_units),
         "verifier_s_per_sample": float(verifier_s / max(1, n_units)),
         "backbone_s_per_sample": float(backbone_s / max(1, n_units)),
+        "fine_s_per_sample": float(fine_s / max(1, n_units)),
+        "anchor_s_per_sample": float(anchor_s / max(1, n_units)),
         "search_s_per_sample": float(search_s / max(1, n_units)),
+        "peak_gpu_mb": peak_gpu_mb,
+        "peak_cpu_mb": peak_cpu_mb,
+        "timing_note": "fine_s = forward fine branch; anchor_s = forward C cum; "
+                       "verifier_s = physics + cham diem + chon (KHONG gom search); "
+                       "search_s = rieng baseline search; moi so deu da sync CUDA",
     }
     if search_info:
         results["__search_info__"] = search_info
@@ -1181,13 +1275,21 @@ def main(argv=None):
                 for v in cfg["vars"]}
             for m in ["greedy"] + rows}
         search_info_seed[seed] = search_info
-        # latency: trung binh qua cac cua so (moi cua so do 1 lan)
+        # latency: trung binh qua cac cua so (moi cua so do 1 lan).
+        # LUU Y: cua so dau tien gom ca khoi tao CUDA context nen thuong cao hon;
+        # `per_window` giu nguyen tung cua so de nhin thay warm-up.
         timing_per_seed[seed] = {
-            k: (float(np.mean([t[k] for t in tacc if k in t])) if tacc else None)
-            for k in ("backbone_s", "verifier_s", "search_s", "total_s",
-                      "verifier_s_per_sample", "backbone_s_per_sample",
-                      "search_s_per_sample")
+            k: (float(np.mean([t[k] for t in tacc if t.get(k) is not None]))
+                if any(t.get(k) is not None for t in tacc) else None)
+            for k in ("backbone_s", "fine_s", "anchor_s", "verifier_s", "search_s",
+                      "total_s", "verifier_s_per_sample", "backbone_s_per_sample",
+                      "fine_s_per_sample", "anchor_s_per_sample",
+                      "search_s_per_sample", "peak_gpu_mb", "peak_cpu_mb")
         }
+        timing_per_seed[seed]["per_window_total_s"] = [
+            float(t.get("total_s", float("nan"))) for t in tacc]
+        timing_per_seed[seed]["per_window_fine_s"] = [
+            float(t.get("fine_s", float("nan"))) for t in tacc]
 
     # ---- tong hop mean/std qua seed ----
     methods = ["greedy"] + rows
@@ -1303,8 +1405,23 @@ def main(argv=None):
             "backbone_s_per_sample_mean": float(np.mean(
                 [timing_per_seed[s]["backbone_s_per_sample"] for s in args.seeds
                  if timing_per_seed[s]["backbone_s_per_sample"] is not None] or [float("nan")])),
-            "note": "verifier_s = search overhead (tuyen tinh theo N); "
-                    "backbone_s = forward (hang so theo N voi quantile head)",
+            "fine_s_per_sample_mean": float(np.mean(
+                [timing_per_seed[s]["fine_s_per_sample"] for s in args.seeds
+                 if timing_per_seed[s]["fine_s_per_sample"] is not None] or [float("nan")])),
+            "anchor_s_per_sample_mean": float(np.mean(
+                [timing_per_seed[s]["anchor_s_per_sample"] for s in args.seeds
+                 if timing_per_seed[s]["anchor_s_per_sample"] is not None] or [float("nan")])),
+            "peak_gpu_mb_mean": float(np.mean(
+                [timing_per_seed[s]["peak_gpu_mb"] for s in args.seeds
+                 if timing_per_seed[s]["peak_gpu_mb"] is not None] or [float("nan")])),
+            "peak_cpu_mb_mean": float(np.mean(
+                [timing_per_seed[s]["peak_cpu_mb"] for s in args.seeds
+                 if timing_per_seed[s]["peak_cpu_mb"] is not None] or [float("nan")])),
+            "note": "fine_s = forward fine (|V| chuoi, hang so theo N voi quantile "
+                    "head); anchor_s = forward C cum; verifier_s = physics + cham "
+                    "diem + chon (KHONG gom search, tuyen tinh theo N); search_s = "
+                    "rieng baseline search. Moi so deu sync CUDA truoc khi doc dong "
+                    "ho. per_window_* cho thay cua so dau gom khoi tao CUDA context.",
         },
         "moran_I": {m: float(np.mean([moran_seed[s][m] for s in args.seeds
                                        if moran_seed[s][m] is not None]))
@@ -1377,6 +1494,27 @@ def main(argv=None):
             r = out["rmse_per_var"][m][v]
             cells.append(f"{'--':>14s}" if r is None else f"{r:>14.4f}")
         print(f"{m:22s} " + " ".join(cells))
+    lat = out["latency"]
+    print("\n=== THOI GIAN CHAY (giay, trung binh qua cua so) ===")
+    print(f"{'seed':>5s} {'fine_s':>10s} {'anchor_s':>10s} {'verifier_s':>11s} "
+          f"{'search_s':>10s} {'total_s':>10s} {'peakGPU_MB':>11s} {'peakCPU_MB':>11s}")
+    for s in args.seeds:
+        t = timing_per_seed.get(s, {})
+        def _f(k):
+            v = t.get(k)
+            return "--" if v is None else f"{v:.3f}"
+        print(f"{s:>5d} {_f('fine_s'):>10s} {_f('anchor_s'):>10s} "
+              f"{_f('verifier_s'):>11s} {_f('search_s'):>10s} {_f('total_s'):>10s} "
+              f"{_f('peak_gpu_mb'):>11s} {_f('peak_cpu_mb'):>11s}")
+    print(f"  per-sample (s/o): fine={lat['fine_s_per_sample_mean']:.6g} "
+          f"anchor={lat['anchor_s_per_sample_mean']:.6g} "
+          f"verifier={lat['verifier_s_per_sample_mean']:.6g}")
+    for s in args.seeds:
+        pw = timing_per_seed.get(s, {}).get("per_window_total_s")
+        if pw:
+            print(f"  seed{s} total_s tung cua so: "
+                  + ", ".join(f"{x:.1f}" for x in pw)
+                  + "   <- cua so dau gom khoi tao CUDA")
     print(f"\nsaved: {jpath}\n       {cpath}")
     return 0
 
