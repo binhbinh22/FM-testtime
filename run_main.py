@@ -902,14 +902,20 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
         greedy_field = {v: pool[v][:, n_samples - 1, :].astype(np.float64)
                         for v in vars_}
         phys_scale = float(np.median(e_phys)) if len(e_phys) else 1.0
+        per_item_s = {}
         if "bon_quantile" in search_names:
             # Best-of-N (quantile): argmin E tren TOAN pool, khong pre-filter.
+            t_one = time.time()
             extra["bon_quantile"] = {
                 v: pool[v][:, int(np.argmin(e_raw)), :].copy() for v in vars_}
-            search_info["bon_quantile"] = {"n_queries": int(n_samples)}
+            _sync()
+            per_item_s["bon_quantile"] = float(time.time() - t_one)
+            search_info["bon_quantile"] = {"n_queries": int(n_samples),
+                                           "elapsed_s": per_item_s["bon_quantile"]}
         if "bon_sample" in search_names:
             # Best-of-N (sample): pool thu hai voi u doc lap tung don vi (khong
             # dung kich ban chung giua cac don vi nhu pool quantile).
+            t_one = time.time()
             pool_s = tc.build_pool_from_quantiles(q_pool, levels, n_samples, rng)
             en_s = tc.compute_energies_cluster(pool_s, anchors, e_phys, labels,
                                                n_clusters, hist_rough, vars_,
@@ -919,18 +925,43 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
                    + weights.spatial * en_s.e_spatial)
             extra["bon_sample"] = {
                 v: pool_s[v][:, int(np.argmin(e_s)), :].copy() for v in vars_}
-            search_info["bon_sample"] = {"n_queries": int(n_samples)}
+            _sync()
+            per_item_s["bon_sample"] = float(time.time() - t_one)
+            search_info["bon_sample"] = {"n_queries": int(n_samples),
+                                         "elapsed_s": per_item_s["bon_sample"]}
         for nm in search_names:
             if nm not in tc.SEARCH_REGISTRY:
                 continue
+            # [MOI] Do rieng tung baseline: truoc day chi co MOT dong ho boc ca
+            # vong lap nen khong tach duoc chi phi CEM / TuRBO / random.
+            t_one = time.time()
             field, info = run_search_baseline(
                 nm, greedy_field, hist_w, anchors, labels, n_clusters, hist_rough,
                 vars_, kernel_fine, W, weights, cfg, alpha_by_unit, n_samples, rng,
                 n_basis, bound_scale, phys_weight, phys_scale, freq_mode)
+            _sync()
+            per_item_s[nm] = float(time.time() - t_one)
+            info = dict(info or {})
+            info["elapsed_s"] = per_item_s[nm]
             extra[nm] = {v: field[v].astype(np.float32) for v in vars_}
             search_info[nm] = info
+    else:
+        per_item_s = {}
     _sync()
     search_s = time.time() - t_search
+
+    # [MOI] Chi phi quy cho TUNG PHUONG PHAP, kieu DEFT Table 9 / LAFP Table 3.
+    # Moi hang Best-of-N (bon_physics, trend, frequency, spatial, full, wo_*,
+    # oracle, random_selection) dung CHUNG mot lan forward + MOT lan tinh nang
+    # luong, nen chi phi cua chung bang nhau; chi cac baseline search co vong
+    # lap rieng moi khac. Don vi: giay cho MOT cua so, tuc ca |V| node.
+    shared_bon_s = float(fine_s + anchor_s + verifier_s)
+    per_method_s = {"greedy": float(fine_s)}
+    for m in sel:
+        if m != "greedy":
+            per_method_s[m] = shared_bon_s
+    for nm, el in per_item_s.items():
+        per_method_s[nm] = float(fine_s + anchor_s + el)
 
     if select_scope == "unit":
         # Moi o lay candidate rieng: pool[v][i, j_i, :] -> (V, F)
@@ -962,9 +993,15 @@ def run_one_window_paper(adapter, hist_w, gt_w, cfg, members, labels, alpha_by_u
         "search_s_per_sample": float(search_s / max(1, n_units)),
         "peak_gpu_mb": peak_gpu_mb,
         "peak_cpu_mb": peak_cpu_mb,
+        "per_method_s": per_method_s,
+        "shared_bon_s": shared_bon_s,
         "timing_note": "fine_s = forward fine branch; anchor_s = forward C cum; "
                        "verifier_s = physics + cham diem + chon (KHONG gom search); "
-                       "search_s = rieng baseline search; moi so deu da sync CUDA",
+                       "search_s = rieng baseline search; moi so deu da sync CUDA. "
+                       "per_method_s = giay cho MOT cua so quy cho tung phuong phap "
+                       "(kieu DEFT Table 9): greedy = fine_s; moi hang Best-of-N = "
+                       "fine_s + anchor_s + verifier_s (dung chung mot lan tinh); "
+                       "baseline search = fine_s + anchor_s + elapsed_s cua no.",
     }
     if search_info:
         results["__search_info__"] = search_info
@@ -1176,6 +1213,10 @@ def main(argv=None):
     rows += [n for n in vnames if n not in rows] + ["random_selection"]
     rows += [nm for nm in search_names if nm not in rows]
 
+    # [MOI] So node that, dung de quy chi phi tung phuong phap ra giay/node
+    # (kieu "seconds per series" cua DEFT Table 9).
+    n_units_all = int(hist[cfg["vars"][0]].shape[1])
+
     for seed in args.seeds:
         rng = np.random.default_rng(seed)
         # `greedy` phai nam trong acc: no duoc ghi rieng (khong qua verifier) va
@@ -1290,6 +1331,15 @@ def main(argv=None):
             float(t.get("total_s", float("nan"))) for t in tacc]
         timing_per_seed[seed]["per_window_fine_s"] = [
             float(t.get("fine_s", float("nan"))) for t in tacc]
+        # [MOI] Chi phi tung phuong phap, trung binh qua cua so.
+        _pm_keys = sorted({m for t in tacc for m in t.get("per_method_s", {})})
+        timing_per_seed[seed]["per_method_s"] = {
+            m: float(np.mean([t["per_method_s"][m] for t in tacc
+                              if m in t.get("per_method_s", {})]))
+            for m in _pm_keys}
+        timing_per_seed[seed]["per_method_per_node_s"] = {
+            m: v / max(1, n_units_all)
+            for m, v in timing_per_seed[seed]["per_method_s"].items()}
 
     # ---- tong hop mean/std qua seed ----
     methods = ["greedy"] + rows
@@ -1417,6 +1467,22 @@ def main(argv=None):
             "peak_cpu_mb_mean": float(np.mean(
                 [timing_per_seed[s]["peak_cpu_mb"] for s in args.seeds
                  if timing_per_seed[s]["peak_cpu_mb"] is not None] or [float("nan")])),
+            # [MOI] Chi phi tung phuong phap (giay/cua so va giay/node), trung
+            # binh qua seed. Day la so de dien bang latency kieu DEFT Table 9.
+            "per_method_s_mean": {
+                m: float(np.mean([timing_per_seed[s]["per_method_s"][m]
+                                  for s in args.seeds
+                                  if m in timing_per_seed[s].get("per_method_s", {})]))
+                for m in sorted({m for s in args.seeds
+                                 for m in timing_per_seed[s].get("per_method_s", {})})},
+            "per_method_per_node_s_mean": {
+                m: float(np.mean([timing_per_seed[s]["per_method_per_node_s"][m]
+                                  for s in args.seeds
+                                  if m in timing_per_seed[s].get(
+                                      "per_method_per_node_s", {})]))
+                for m in sorted({m for s in args.seeds
+                                 for m in timing_per_seed[s].get(
+                                     "per_method_per_node_s", {})})},
             "note": "fine_s = forward fine (|V| chuoi, hang so theo N voi quantile "
                     "head); anchor_s = forward C cum; verifier_s = physics + cham "
                     "diem + chon (KHONG gom search, tuyen tinh theo N); search_s = "
@@ -1515,6 +1581,14 @@ def main(argv=None):
             print(f"  seed{s} total_s tung cua so: "
                   + ", ".join(f"{x:.1f}" for x in pw)
                   + "   <- cua so dau gom khoi tao CUDA")
+    pm = lat.get("per_method_s_mean") or {}
+    if pm:
+        print("\n=== CHI PHI TUNG PHUONG PHAP (giay/cua so, ca |V| node) ===")
+        print(f"{'method':22s} {'s/window':>10s} {'s/node':>12s}")
+        for m in sorted(pm, key=lambda x: pm[x]):
+            pn = (lat.get("per_method_per_node_s_mean") or {}).get(m)
+            print(f"{m:22s} {pm[m]:10.3f} "
+                  f"{('--' if pn is None else f'{pn:.6f}'):>12s}")
     print(f"\nsaved: {jpath}\n       {cpath}")
     return 0
 
